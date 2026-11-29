@@ -335,6 +335,7 @@ public struct RhythmDaySummary: Identifiable, Sendable, Equatable {
 @Observable
 public final class BlythesLifeStore {
     public static let defaultBedtimeWakeWindowMinutes: Double = Double(ScheduleConfig.defaultBedtimeWakeWindowMinutes)
+    public static let maxEventsPerSyncPush = 300
 
     public var profile: ProfileDTO
     public var household: HouseholdDTO
@@ -402,6 +403,8 @@ public final class BlythesLifeStore {
     @ObservationIgnored private let apiClient: (any BackendAPIProviding)?
     @ObservationIgnored private let tokenStore: any AuthTokenStorage
     @ObservationIgnored private let notificationScheduler: any PumpNotificationScheduling
+    @ObservationIgnored private let usesLiveWallClock: Bool
+    @ObservationIgnored private var clockOffset: TimeInterval = 0
     @ObservationIgnored private var accessToken: String?
     @ObservationIgnored private var refreshToken: String?
     @ObservationIgnored private var inFlightRefreshTask: Task<String, Error>?
@@ -411,6 +414,9 @@ public final class BlythesLifeStore {
     @ObservationIgnored private var sseTask: Task<Void, Never>?
     @ObservationIgnored private var notificationSyncTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistError: String?
+    @ObservationIgnored private var isFlushingOutbox = false
+    @ObservationIgnored private var needsAnotherOutboxFlush = false
+    @ObservationIgnored private var outboxFlushWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         storage: any LocalStateStorage = FileLocalStateStorage(),
@@ -427,6 +433,7 @@ public final class BlythesLifeStore {
         self.apiClient = apiClient
         self.tokenStore = tokenStore
         self.notificationScheduler = notificationScheduler
+        self.usesLiveWallClock = (apiClient != nil && initialNow == nil)
         self.isProcessingScan = false
         self.isAuthenticating = false
         self.lastSyncError = nil
@@ -538,6 +545,12 @@ public final class BlythesLifeStore {
         self.authEmail = loadedState.authEmail
         self.displayName = loadedState.displayName
 
+        if self.usesLiveWallClock && !self.isDemoPreview {
+            self.clockOffset = 0
+        } else {
+            self.clockOffset = self.now.timeIntervalSince(Date())
+        }
+
         reconcileActiveTimersFromEvents()
 
         if autoStartClock {
@@ -573,21 +586,28 @@ public final class BlythesLifeStore {
 
     public func tick(now: Date) {
         self.now = now
+        self.clockOffset = now.timeIntervalSince(Date())
+    }
+
+    private func refreshWallClockIfLive() {
+        guard usesLiveWallClock && !isDemoPreview else { return }
+        self.now = Date()
+        self.clockOffset = 0
     }
 
     public func startClock(intervalSeconds: TimeInterval = 1.0) {
         stopClock()
         let nanos = UInt64(max(0.1, intervalSeconds) * 1_000_000_000)
         clockTask = Task { [weak self] in
-            var lastWall = Date()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: nanos)
                 if Task.isCancelled { break }
-                let wall = Date()
-                let delta = max(0, wall.timeIntervalSince(lastWall))
-                lastWall = wall
                 guard let self else { break }
-                self.now = self.now.addingTimeInterval(delta)
+                if self.usesLiveWallClock && !self.isDemoPreview {
+                    self.now = Date()
+                } else {
+                    self.now = Date().addingTimeInterval(self.clockOffset)
+                }
             }
         }
     }
@@ -677,23 +697,7 @@ public final class BlythesLifeStore {
     /// Non-deleted completed events belonging to today's local calendar day, sorted newest first.
     /// Open-ended live timers (`isOpenLiveTimer`) are represented by live timer cards/banners until completed.
     public var todayEvents: [EventDTO] {
-        let calendar = profileCalendar
-        return activeEvents
-            .filter { event in
-                if event.isOpenLiveTimer {
-                    return false
-                }
-                if case .sleep(let meta) = event.metadata, meta.sleepType == .night, let endedAt = event.endedAt {
-                    return calendar.isDate(endedAt, inSameDayAs: now) || calendar.isDate(event.startedAt, inSameDayAs: now)
-                }
-                return calendar.isDate(event.startedAt, inSameDayAs: now)
-            }
-            .sorted { lhs, rhs in
-                let lt = displayTimestamp(for: lhs)
-                let rt = displayTimestamp(for: rhs)
-                if lt != rt { return lt > rt }
-                return lhs.createdAt > rhs.createdAt
-            }
+        events(onDayOf: now)
     }
 
     public var completedNapsToday: [EventDTO] {
@@ -1248,12 +1252,21 @@ public final class BlythesLifeStore {
 
     // MARK: - 7-Day Rhythm Aggregation
 
-    public var rhythmWeekDays: [RhythmDaySummary] {
+    public func rhythmWeekDays(endingOn anchorDate: Date) -> [RhythmDaySummary] {
         let calendar = profileCalendar
         let tz = profileTimeZone
+        let anchorDayStart = calendar.startOfDay(for: anchorDate)
         let todayStart = calendar.startOfDay(for: now)
-        let nonDeleted = activeEvents
-        let openSleepIsNap = !isActiveSleepNight
+        let weekStart = calendar.date(byAdding: .day, value: -6, to: anchorDayStart) ?? anchorDayStart
+        let weekEnd = calendar.date(byAdding: .day, value: 1, to: anchorDayStart) ?? anchorDayStart
+        let searchFloor = weekStart.addingTimeInterval(-36 * 3600)
+
+        let weekCandidates = events.filter { event in
+            event.deletedAt == nil
+                && !event.isOpenLiveTimer
+                && event.startedAt < weekEnd
+                && (event.endedAt ?? event.startedAt) >= searchFloor
+        }
 
         let weekdayFormatter = DateFormatter()
         weekdayFormatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1274,14 +1287,15 @@ public final class BlythesLifeStore {
         isoFormatter.dateFormat = "yyyy-MM-dd"
 
         var summaries: [RhythmDaySummary] = []
+        summaries.reserveCapacity(7)
 
         for offset in -6 ... 0 {
-            guard let dayStart = calendar.date(byAdding: .day, value: offset, to: todayStart),
+            guard let dayStart = calendar.date(byAdding: .day, value: offset, to: anchorDayStart),
                   let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart)
             else {
                 continue
             }
-            let isToday = (offset == 0)
+            let isToday = calendar.isDate(dayStart, inSameDayAs: todayStart)
 
             var sleepSpans: [RhythmSleepSpan] = []
             var bottleMarks: [RhythmBottleMark] = []
@@ -1290,8 +1304,7 @@ public final class BlythesLifeStore {
             var mealMinutes: [Double] = []
             var diaperMinutes: [Double] = []
 
-            for event in nonDeleted {
-                guard !event.isOpenLiveTimer else { continue }
+            for event in weekCandidates {
                 switch event.metadata {
                 case .sleep(let meta):
                     // Open-ended active sleep events are rendered once via `activeNapStart` below so they are never double-counted.
@@ -1408,6 +1421,7 @@ public final class BlythesLifeStore {
 
             // Include live active nap span on today's column
             if isToday, let napStart = activeNapStart, now >= napStart {
+                let openSleepIsNap = !isActiveSleepNight
                 let clippedStart = max(napStart, dayStart)
                 let clippedEnd = min(now, dayEnd)
                 let startMin = clippedStart.timeIntervalSince(dayStart) / 60.0
@@ -1495,30 +1509,93 @@ public final class BlythesLifeStore {
         return summaries
     }
 
-    public var rhythmWeekRangeTitle: String {
-        let days = rhythmWeekDays
+    public var rhythmWeekDays: [RhythmDaySummary] {
+        rhythmWeekDays(endingOn: now)
+    }
+
+    public func rhythmWeekRangeTitle(for days: [RhythmDaySummary]) -> String {
         guard let first = days.first, let last = days.last else { return "" }
-        return FormattingHelpers.formatWeekRange(start: first.date, end: last.date, timeZone: profileTimeZone)
+        return FormattingHelpers.formatWeekRange(
+            start: first.date,
+            end: last.date,
+            timeZone: profileTimeZone,
+            referenceDate: now
+        )
+    }
+
+    public var rhythmWeekRangeTitle: String {
+        rhythmWeekRangeTitle(for: rhythmWeekDays)
+    }
+
+    public func rhythmWeekPumpedSummary(for days: [RhythmDaySummary]) -> (oz: Double, ml: Double, count: Int) {
+        let ozSum = days.reduce(0.0) { $0 + $1.totalPumpedOz }
+        let mlSum = days.reduce(0.0) { $0 + $1.totalPumpedMl }
+        let count = days.reduce(0) { $0 + $1.pumpCount }
+        return (
+            oz: (ozSum * 100.0).rounded() / 100.0,
+            ml: (mlSum * 10.0).rounded() / 10.0,
+            count: count
+        )
     }
 
     public var rhythmWeekTotalPumpedOz: Double {
-        let sum = rhythmWeekDays.reduce(0) { $0 + $1.totalPumpedOz }
-        return (sum * 100.0).rounded() / 100.0
+        rhythmWeekPumpedSummary(for: rhythmWeekDays).oz
     }
 
     public var rhythmWeekTotalPumpedMl: Double {
-        let sum = rhythmWeekDays.reduce(0) { $0 + $1.totalPumpedMl }
-        return (sum * 10.0).rounded() / 10.0
+        rhythmWeekPumpedSummary(for: rhythmWeekDays).ml
     }
 
     public var rhythmWeekPumpCount: Int {
-        rhythmWeekDays.reduce(0) { $0 + $1.pumpCount }
+        rhythmWeekPumpedSummary(for: rhythmWeekDays).count
+    }
+
+    public var earliestEventDate: Date? {
+        var earliest: Date?
+        for event in events where event.deletedAt == nil && !event.isOpenLiveTimer {
+            if let current = earliest {
+                if event.startedAt < current {
+                    earliest = event.startedAt
+                }
+            } else {
+                earliest = event.startedAt
+            }
+        }
+        return earliest
+    }
+
+    public func events(onDayOf date: Date) -> [EventDTO] {
+        let calendar = profileCalendar
+        let dayStart = calendar.startOfDay(for: date)
+        let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart)
+            ?? dayStart.addingTimeInterval(24 * 3600)
+
+        var matched: [EventDTO] = []
+        for event in events where event.deletedAt == nil && !event.isOpenLiveTimer {
+            if event.startedAt >= dayStart && event.startedAt < dayEnd {
+                matched.append(event)
+            } else if case .sleep(let meta) = event.metadata,
+                      meta.sleepType == .night,
+                      let endedAt = event.endedAt,
+                      endedAt >= dayStart && endedAt < dayEnd
+            {
+                matched.append(event)
+            }
+        }
+
+        return matched.sorted { lhs, rhs in
+            let lt = displayTimestamp(for: lhs)
+            let rt = displayTimestamp(for: rhs)
+            if lt != rt { return lt > rt }
+            return lhs.createdAt > rhs.createdAt
+        }
     }
 
     // MARK: - Sleep & Nap Actions (Multi-Device Live Sync)
 
     @discardableResult
     public func toggleNap() -> EventDTO? {
+        refreshWallClockIfLive()
         guard let napStart = activeNapStart else {
             let isNight = shouldClassifySleepAsNight(asOf: now)
             let openSleep = makeEvent(
@@ -1537,7 +1614,7 @@ public final class BlythesLifeStore {
                     if let idx = self.events.firstIndex(where: { $0.id == openSleep.id }) {
                         var softDeleted = self.events[idx]
                         softDeleted.deletedAt = self.now
-                        softDeleted.updatedAt = self.now
+                        softDeleted.updatedAt = self.nextMonotonicUpdatedAt(after: softDeleted.updatedAt)
                         softDeleted.updatedBy = self.currentUserId
                         self.events[idx] = softDeleted
                         self.enqueueEventOutbox(softDeleted, operation: .delete)
@@ -1566,7 +1643,7 @@ public final class BlythesLifeStore {
             var completed = previousOpen
             completed.startedAt = napStart
             completed.endedAt = end
-            completed.updatedAt = now
+            completed.updatedAt = nextMonotonicUpdatedAt(after: previousOpen.updatedAt)
             completed.updatedBy = currentUserId
             events[openIndex] = completed
 
@@ -1581,7 +1658,7 @@ public final class BlythesLifeStore {
                 if let idx = self.events.firstIndex(where: { $0.id == completed.id }) {
                     var reopened = completed
                     reopened.endedAt = nil
-                    reopened.updatedAt = self.now
+                    reopened.updatedAt = self.nextMonotonicUpdatedAt(after: self.events[idx].updatedAt)
                     reopened.updatedBy = self.currentUserId
                     self.events[idx] = reopened
                     self.enqueueEventOutbox(reopened, operation: .upsert)
@@ -1616,6 +1693,7 @@ public final class BlythesLifeStore {
     }
 
     public func updateActiveNapStart(_ newStart: Date) {
+        refreshWallClockIfLive()
         let previous = activeNapStart
         activeNapStart = newStart
 
@@ -1626,7 +1704,7 @@ public final class BlythesLifeStore {
             openEventId = events[idx].id
             var updated = events[idx]
             updated.startedAt = newStart
-            updated.updatedAt = now
+            updated.updatedAt = nextMonotonicUpdatedAt(after: events[idx].updatedAt)
             updated.updatedBy = currentUserId
             events[idx] = updated
             enqueueEventOutbox(updated, operation: .upsert)
@@ -1646,7 +1724,7 @@ public final class BlythesLifeStore {
                let idx = self.events.firstIndex(where: { $0.id == openEventId })
             {
                 var reverted = previousOpenEvent
-                reverted.updatedAt = self.now
+                reverted.updatedAt = self.nextMonotonicUpdatedAt(after: self.events[idx].updatedAt)
                 reverted.updatedBy = self.currentUserId
                 self.events[idx] = reverted
                 self.enqueueEventOutbox(reverted, operation: .upsert)
@@ -1657,6 +1735,7 @@ public final class BlythesLifeStore {
     }
 
     public func switchActiveSleepType(_ newType: SleepType) {
+        refreshWallClockIfLive()
         guard activeNapStart != nil else { return }
         guard let idx = latestOpenSleepEventIndex() else { return }
 
@@ -1673,7 +1752,7 @@ public final class BlythesLifeStore {
 
         var updated = previous
         updated.metadata = .sleep(SleepMetadata(sleepType: newType, location: existingLocation))
-        updated.updatedAt = now
+        updated.updatedAt = nextMonotonicUpdatedAt(after: previous.updatedAt)
         updated.updatedBy = currentUserId
         events[idx] = updated
 
@@ -1690,7 +1769,7 @@ public final class BlythesLifeStore {
             else { return }
             var reverted = self.events[revertIdx]
             reverted.metadata = previousMetadata
-            reverted.updatedAt = self.now
+            reverted.updatedAt = self.nextMonotonicUpdatedAt(after: self.events[revertIdx].updatedAt)
             reverted.updatedBy = self.currentUserId
             self.events[revertIdx] = reverted
             self.enqueueEventOutbox(reverted, operation: .upsert)
@@ -1723,6 +1802,7 @@ public final class BlythesLifeStore {
     // MARK: - Nursing Actions (Multi-Device Live Sync)
 
     public func tapNursingSide(_ side: BreastSide) {
+        refreshWallClockIfLive()
         let targetSide: BreastSide = (side == .right) ? .right : .left
         guard let session = activeNursing else {
             let openEvent = makeEvent(
@@ -1802,7 +1882,7 @@ public final class BlythesLifeStore {
             updated.startedAt = session.startedAt
             updated.endedAt = nil
             updated.metadata = .feeding(liveMeta)
-            updated.updatedAt = now
+            updated.updatedAt = nextMonotonicUpdatedAt(after: events[idx].updatedAt)
             updated.updatedBy = currentUserId
             events[idx] = updated
             backingEventId = updated.id
@@ -1812,7 +1892,7 @@ public final class BlythesLifeStore {
             updated.startedAt = session.startedAt
             updated.endedAt = nil
             updated.metadata = .feeding(liveMeta)
-            updated.updatedAt = now
+            updated.updatedAt = nextMonotonicUpdatedAt(after: events[idx].updatedAt)
             updated.updatedBy = currentUserId
             events[idx] = updated
             backingEventId = updated.id
@@ -1844,6 +1924,7 @@ public final class BlythesLifeStore {
 
     @discardableResult
     public func finishNursing() -> EventDTO? {
+        refreshWallClockIfLive()
         guard let session = activeNursing else { return nil }
         let elapsed = session.elapsedSeconds(asOf: now)
 
@@ -1892,7 +1973,7 @@ public final class BlythesLifeStore {
             completed.endedAt = max(now, session.startedAt)
             completed.deletedAt = nil
             completed.metadata = .feeding(completedMetadata)
-            completed.updatedAt = now
+            completed.updatedAt = nextMonotonicUpdatedAt(after: events[openIndex].updatedAt)
             completed.updatedBy = currentUserId
             events[openIndex] = completed
 
@@ -1933,7 +2014,7 @@ public final class BlythesLifeStore {
                             activeSegmentStartedAt: nil
                         )
                     )
-                    reopened.updatedAt = self.now
+                    reopened.updatedAt = self.nextMonotonicUpdatedAt(after: self.events[idx].updatedAt)
                     reopened.updatedBy = self.currentUserId
                     self.events[idx] = reopened
                     self.enqueueEventOutbox(reopened, operation: .upsert)
@@ -1974,6 +2055,7 @@ public final class BlythesLifeStore {
     }
 
     public func discardNursing() {
+        refreshWallClockIfLive()
         guard let session = activeNursing else { return }
         let elapsed = session.elapsedSeconds(asOf: now)
         let rawLastSide = session.lastActiveSide ?? session.activeSide
@@ -2014,7 +2096,7 @@ public final class BlythesLifeStore {
             if hasLiveSession {
                 var softDeleted = events[idx]
                 softDeleted.deletedAt = now
-                softDeleted.updatedAt = now
+                softDeleted.updatedAt = nextMonotonicUpdatedAt(after: events[idx].updatedAt)
                 softDeleted.updatedBy = currentUserId
                 events[idx] = softDeleted
                 enqueueEventOutbox(softDeleted, operation: .delete)
@@ -2030,6 +2112,8 @@ public final class BlythesLifeStore {
         showToast("Nursing timer discarded") { [weak self] in
             guard let self else { return }
             if let snapshot = backedSnapshot {
+                let existingIdx = self.events.firstIndex(where: { $0.id == snapshot.id })
+                let baselineUpdatedAt = existingIdx.map { self.events[$0].updatedAt } ?? snapshot.updatedAt
                 var restored = snapshot
                 restored.startedAt = session.startedAt
                 restored.endedAt = nil
@@ -2050,9 +2134,9 @@ public final class BlythesLifeStore {
                         activeSegmentStartedAt: nil
                     )
                 )
-                restored.updatedAt = self.now
+                restored.updatedAt = self.nextMonotonicUpdatedAt(after: baselineUpdatedAt)
                 restored.updatedBy = self.currentUserId
-                if let idx = self.events.firstIndex(where: { $0.id == restored.id }) {
+                if let idx = existingIdx {
                     self.events[idx] = restored
                 } else {
                     self.events.append(restored)
@@ -2161,6 +2245,7 @@ public final class BlythesLifeStore {
     // MARK: - Pump Timer Actions (Multi-Device Live Sync)
 
     public func tapPumpSide(_ side: BreastSide) {
+        refreshWallClockIfLive()
         let targetIsRight = (side == .right)
         guard let session = activePump else {
             var newSession = ActivePumpSession(
@@ -2245,6 +2330,7 @@ public final class BlythesLifeStore {
     }
 
     public func togglePumpBoth() {
+        refreshWallClockIfLive()
         guard let session = activePump else {
             var newSession = ActivePumpSession(
                 eventId: nil,
@@ -2321,6 +2407,7 @@ public final class BlythesLifeStore {
         side: BreastSide? = nil,
         notes: String? = nil
     ) -> EventDTO? {
+        refreshWallClockIfLive()
         guard let session = activePump else { return nil }
         let elapsed = session.elapsedSeconds(asOf: now)
         let sessionMinutes = max(1, Int((elapsed.session / 60.0).rounded()))
@@ -2410,7 +2497,7 @@ public final class BlythesLifeStore {
             completed.notes = trimmedNonEmpty(notes)
             completed.deletedAt = nil
             completed.metadata = .pump(completedMetadata)
-            completed.updatedAt = now
+            completed.updatedAt = nextMonotonicUpdatedAt(after: events[openIndex].updatedAt)
             completed.updatedBy = currentUserId
             events[openIndex] = completed
 
@@ -2439,7 +2526,7 @@ public final class BlythesLifeStore {
                     reopened.deletedAt = nil
                     reopened.notes = previousNotes
                     reopened.metadata = .pump(self.makeLivePumpMetadata(for: pausedBackup, asOf: self.now))
-                    reopened.updatedAt = self.now
+                    reopened.updatedAt = self.nextMonotonicUpdatedAt(after: self.events[idx].updatedAt)
                     reopened.updatedBy = self.currentUserId
                     self.events[idx] = reopened
                     self.enqueueEventOutbox(reopened, operation: .upsert)
@@ -2485,6 +2572,7 @@ public final class BlythesLifeStore {
     }
 
     public func discardPumpTimer() {
+        refreshWallClockIfLive()
         guard let session = activePump else { return }
         let elapsed = session.elapsedSeconds(asOf: now)
 
@@ -2516,7 +2604,7 @@ public final class BlythesLifeStore {
             if hasLiveSession {
                 var softDeleted = events[idx]
                 softDeleted.deletedAt = now
-                softDeleted.updatedAt = now
+                softDeleted.updatedAt = nextMonotonicUpdatedAt(after: events[idx].updatedAt)
                 softDeleted.updatedBy = currentUserId
                 events[idx] = softDeleted
                 enqueueEventOutbox(softDeleted, operation: .delete)
@@ -2533,14 +2621,16 @@ public final class BlythesLifeStore {
         showToast("Pump timer discarded") { [weak self] in
             guard let self else { return }
             if let snapshot = backedSnapshot {
+                let existingIdx = self.events.firstIndex(where: { $0.id == snapshot.id })
+                let baselineUpdatedAt = existingIdx.map { self.events[$0].updatedAt } ?? snapshot.updatedAt
                 var restored = snapshot
                 restored.startedAt = session.startedAt
                 restored.endedAt = nil
                 restored.deletedAt = nil
                 restored.metadata = .pump(self.makeLivePumpMetadata(for: pausedBackup, asOf: self.now))
-                restored.updatedAt = self.now
+                restored.updatedAt = self.nextMonotonicUpdatedAt(after: baselineUpdatedAt)
                 restored.updatedBy = self.currentUserId
-                if let idx = self.events.firstIndex(where: { $0.id == restored.id }) {
+                if let idx = existingIdx {
                     self.events[idx] = restored
                 } else {
                     self.events.append(restored)
@@ -2823,7 +2913,7 @@ public final class BlythesLifeStore {
         let previous = events[index]
         let affectsPump = (previous.eventType == .pump || updated.eventType == .pump)
         var stamped = updated
-        stamped.updatedAt = now
+        stamped.updatedAt = nextMonotonicUpdatedAt(after: previous.updatedAt)
         stamped.updatedBy = currentUserId
         events[index] = stamped
 
@@ -2838,7 +2928,7 @@ public final class BlythesLifeStore {
         showToast("\(title) updated") { [weak self] in
             guard let self, let idx = self.events.firstIndex(where: { $0.id == previous.id }) else { return }
             var restored = previous
-            restored.updatedAt = self.now
+            restored.updatedAt = self.nextMonotonicUpdatedAt(after: self.events[idx].updatedAt)
             restored.updatedBy = self.currentUserId
             self.events[idx] = restored
             self.enqueueEventOutbox(restored, operation: .upsert)
@@ -2858,7 +2948,7 @@ public final class BlythesLifeStore {
 
         var softDeleted = previous
         softDeleted.deletedAt = now
-        softDeleted.updatedAt = now
+        softDeleted.updatedAt = nextMonotonicUpdatedAt(after: previous.updatedAt)
         softDeleted.updatedBy = currentUserId
         events[index] = softDeleted
 
@@ -2873,7 +2963,7 @@ public final class BlythesLifeStore {
             guard let self, let idx = self.events.firstIndex(where: { $0.id == previous.id }) else { return }
             var restored = previous
             restored.deletedAt = nil
-            restored.updatedAt = self.now
+            restored.updatedAt = self.nextMonotonicUpdatedAt(after: self.events[idx].updatedAt)
             restored.updatedBy = self.currentUserId
             self.events[idx] = restored
             self.enqueueEventOutbox(restored, operation: .upsert)
@@ -3096,7 +3186,7 @@ public final class BlythesLifeStore {
                 updated.metadata = resolvedMetadata
                 updated.source = .paperScan
                 updated.scanId = sheetId
-                updated.updatedAt = now
+                updated.updatedAt = nextMonotonicUpdatedAt(after: previous.updatedAt)
                 updated.updatedBy = currentUserId
                 events[existingIdx] = updated
                 updatedBackups.append((existingIdx, previous))
@@ -3160,7 +3250,7 @@ public final class BlythesLifeStore {
 
     @discardableResult
     public func importHuckleberryCSV(_ csv: String) -> Int {
-        let parsed = HuckleberryCSVImporter.parse(
+        let summary = HuckleberryCSVImporter.parseDetailed(
             csvString: csv,
             profileId: profile.id,
             userId: currentUserId,
@@ -3169,7 +3259,7 @@ public final class BlythesLifeStore {
 
         var existingExternalIds = Set(activeEvents.compactMap(\.externalId))
         var newlyAdded: [EventDTO] = []
-        for event in parsed {
+        for event in summary.events {
             if let extId = event.externalId {
                 guard existingExternalIds.insert(extId).inserted else { continue }
             }
@@ -3182,7 +3272,11 @@ public final class BlythesLifeStore {
         }
 
         let noun = newlyAdded.count == 1 ? "entry" : "entries"
-        commitNewEvents(newlyAdded, toastMessage: "Imported \(newlyAdded.count) \(noun) from Huckleberry")
+        let baseMessage = "Imported \(newlyAdded.count) \(noun) from Huckleberry"
+        let toastMessage = summary.unrecognizedRowCount > 0
+            ? "\(baseMessage) (\(summary.unrecognizedRowCount) skipped)"
+            : baseMessage
+        commitNewEvents(newlyAdded, toastMessage: toastMessage)
         return newlyAdded.count
     }
 
@@ -3291,6 +3385,7 @@ public final class BlythesLifeStore {
             isSignedInWithApple = true
             isDemoPreview = false
             now = Date()
+            clockOffset = 0
             lastSyncError = nil
 
             if !session.households.isEmpty {
@@ -3415,6 +3510,7 @@ public final class BlythesLifeStore {
             sessionStage = .ready
             lastSyncError = nil
             now = Date()
+            clockOffset = 0
             syncStatus = .synced(now)
             persistState()
 
@@ -3428,6 +3524,7 @@ public final class BlythesLifeStore {
 
     /// Restores and resumes a live backend session on app launch or return to foreground.
     public func resumeLiveSession() async {
+        refreshWallClockIfLive()
         guard let apiClient, !isDemoPreview else { return }
 
         if accessToken == nil && refreshToken == nil, let stored = tokenStore.load() {
@@ -3541,7 +3638,7 @@ public final class BlythesLifeStore {
                 pendingJoinRequest = nil
                 hasCompletedHouseholdSetup = true
                 sessionStage = .ready
-                now = Date()
+                refreshWallClockIfLive()
                 lastSyncError = nil
                 persistState()
 
@@ -3562,7 +3659,7 @@ public final class BlythesLifeStore {
 
         guard sessionStage == .ready else { return }
 
-        now = Date()
+        refreshWallClockIfLive()
         syncStatus = .syncing
 
         do {
@@ -4138,6 +4235,7 @@ public final class BlythesLifeStore {
         syncStatus = .localOnly
         lastSyncError = nil
         now = SampleSeedData.defaultReferenceDate
+        clockOffset = now.timeIntervalSince(Date())
         dismissToast()
     }
 
@@ -4166,6 +4264,7 @@ public final class BlythesLifeStore {
         syncStatus = .localOnly
         lastSyncError = nil
         now = currentNow
+        clockOffset = 0
         dismissToast()
         persistState()
     }
@@ -4240,6 +4339,7 @@ public final class BlythesLifeStore {
         syncStatus = .localOnly
         lastSyncError = nil
         now = currentNow
+        clockOffset = 0
         pumpNotificationSettings = PumpNotificationSettings()
         notificationSyncTask?.cancel()
         notificationSyncTask = nil
@@ -4287,6 +4387,7 @@ public final class BlythesLifeStore {
         syncStatus = .localOnly
         lastSyncError = nil
         now = currentNow
+        clockOffset = 0
         pumpNotificationSettings = PumpNotificationSettings()
         notificationSyncTask?.cancel()
         notificationSyncTask = nil
@@ -4449,6 +4550,7 @@ public final class BlythesLifeStore {
         syncStatus = .localOnly
         lastSyncError = nil
         now = currentNow
+        clockOffset = 0
         pumpNotificationSettings = PumpNotificationSettings()
         notificationSyncTask?.cancel()
         let scheduler = notificationScheduler
@@ -4489,6 +4591,7 @@ public final class BlythesLifeStore {
     // MARK: - Toast & Undo
 
     public func undoLastToast() {
+        refreshWallClockIfLive()
         let action = undoAction
         undoAction = nil
         dismissToast()
@@ -4523,65 +4626,204 @@ public final class BlythesLifeStore {
               sessionStage == .ready,
               (accessToken != nil || refreshToken != nil)
         else { return }
-        guard !outbox.isEmpty else {
-            if let watermark = serverWatermark {
-                syncStatus = .synced(watermark)
+
+        if isFlushingOutbox {
+            needsAnotherOutboxFlush = true
+            await withCheckedContinuation { continuation in
+                outboxFlushWaiters.append(continuation)
             }
             return
         }
 
+        isFlushingOutbox = true
+        defer {
+            isFlushingOutbox = false
+            needsAnotherOutboxFlush = false
+            let waiters = outboxFlushWaiters
+            outboxFlushWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+
+        while true {
+            needsAnotherOutboxFlush = false
+            guard !isDemoPreview,
+                  sessionStage == .ready,
+                  (accessToken != nil || refreshToken != nil)
+            else { break }
+
+            guard !outbox.isEmpty else {
+                if let watermark = serverWatermark {
+                    syncStatus = .synced(watermark)
+                }
+                break
+            }
+
+            let passSucceeded = await performOutboxFlushPass(apiClient: apiClient)
+            if !passSucceeded || !needsAnotherOutboxFlush || outbox.isEmpty {
+                break
+            }
+        }
+    }
+
+    private func performOutboxFlushPass(apiClient: any BackendAPIProviding) async -> Bool {
         syncStatus = .syncing
 
+        let decoder = BlythesLifeJSONCoding.makeDecoder()
         var eventsById: [UUID: EventDTO] = [:]
         var profilesById: [UUID: ProfileDTO] = [:]
+        var pushedEventOutboxIds: [UUID: Set<UUID>] = [:]
+        var pushedProfileOutboxIds: [UUID: Set<UUID>] = [:]
+
         for item in outbox {
             switch item.entityKind {
             case .event:
-                if let decoded = try? item.decodedEvent() {
+                if let decoded = try? decoder.decode(EventDTO.self, from: item.payload) {
                     eventsById[decoded.id] = decoded
+                    pushedEventOutboxIds[decoded.id, default: []].insert(item.id)
                 }
             case .profile:
-                if let decoded = try? item.decodedProfile() {
+                if let decoded = try? decoder.decode(ProfileDTO.self, from: item.payload) {
                     profilesById[decoded.id] = decoded
+                    pushedProfileOutboxIds[decoded.id, default: []].insert(item.id)
                 }
             }
         }
 
-        let request = SyncPushRequest(
-            events: Array(eventsById.values),
-            profiles: profilesById.isEmpty ? nil : Array(profilesById.values)
-        )
-
-        do {
-            let response = try await performAuthorized { token in
-                try await apiClient.syncPush(request, accessToken: token)
+        var sortedEvents = Array(eventsById.values).sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt < rhs.updatedAt
             }
-            let acceptedEvents = Set(response.acceptedEventIds)
-            let acceptedProfiles = Set(response.acceptedProfileIds)
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
 
-            outbox.removeAll { item in
-                switch item.entityKind {
-                case .event: return acceptedEvents.contains(item.entityId)
-                case .profile: return acceptedProfiles.contains(item.entityId)
+        // Monotonic millisecond tie-breaking: preserve distinct timestamps untouched when
+        // strictly newer than `serverWatermark`, and bump colliding or stale timestamps
+        // (including rapid taps queued while an earlier push advanced `serverWatermark`)
+        // so both rounded epoch milliseconds and serialized ISO-8601 fractional-second
+        // strings are strictly increasing on the wire.
+        var adjustedEventsById: [UUID: EventDTO] = [:]
+        var lastAssignedMs: Int64? = serverWatermark.map(Self.epochMilliseconds)
+        var lastFormattedISO: String? = serverWatermark.map(BlythesLifeJSONCoding.formatISO8601)
+        for idx in sortedEvents.indices {
+            let currentDate = sortedEvents[idx].updatedAt
+            let currentMs = Self.epochMilliseconds(currentDate)
+            let currentISO = BlythesLifeJSONCoding.formatISO8601(currentDate)
+            let collidesWithPrevious: Bool
+            if let prevMs = lastAssignedMs, let prevISO = lastFormattedISO {
+                collidesWithPrevious = (currentMs <= prevMs) || (currentISO <= prevISO)
+            } else {
+                collidesWithPrevious = false
+            }
+
+            if collidesWithPrevious, let prevMs = lastAssignedMs {
+                let nextMs = max(prevMs + 1, currentMs + 1)
+                // Add +0.25ms sub-millisecond cushion so binary64 truncation in Foundation's
+                // ISO8601FormatStyle always lands on `nextMs` while `.rounded()` also equals `nextMs`.
+                let adjustedDate = Date(timeIntervalSince1970: (Double(nextMs) + 0.25) / 1000.0)
+                sortedEvents[idx].updatedAt = adjustedDate
+                adjustedEventsById[sortedEvents[idx].id] = sortedEvents[idx]
+                lastAssignedMs = nextMs
+                lastFormattedISO = BlythesLifeJSONCoding.formatISO8601(adjustedDate)
+            } else {
+                lastAssignedMs = currentMs
+                lastFormattedISO = currentISO
+            }
+        }
+
+        if !adjustedEventsById.isEmpty {
+            for idx in events.indices {
+                if let adjusted = adjustedEventsById[events[idx].id] {
+                    events[idx].updatedAt = adjusted.updatedAt
                 }
             }
-            serverWatermark = response.serverWatermark
-            lastSyncError = nil
-            syncStatus = outbox.isEmpty
-                ? .synced(response.serverWatermark)
-                : .offline(pendingCount: outbox.count)
-            persistState()
-        } catch BackendAPIError.unauthorized {
-            lastSyncError = "Session expired. Sign in again."
-            persistState()
-        } catch {
-            for idx in outbox.indices {
-                outbox[idx].retryCount += 1
+            let encoder = BlythesLifeJSONCoding.makeEncoder()
+            for idx in outbox.indices where outbox[idx].entityKind == .event {
+                if let adjusted = adjustedEventsById[outbox[idx].entityId],
+                   let encoded = try? encoder.encode(adjusted)
+                {
+                    outbox[idx].payload = encoded
+                }
             }
-            lastSyncError = error.localizedDescription
-            syncStatus = .offline(pendingCount: outbox.count)
-            persistState()
         }
+
+        let profilesToPush = Array(profilesById.values)
+        let chunkSize = Self.maxEventsPerSyncPush
+        var eventChunks: [[EventDTO]] = []
+        if sortedEvents.isEmpty {
+            if !profilesToPush.isEmpty {
+                eventChunks.append([])
+            }
+        } else {
+            var start = 0
+            while start < sortedEvents.count {
+                let end = min(start + chunkSize, sortedEvents.count)
+                eventChunks.append(Array(sortedEvents[start..<end]))
+                start = end
+            }
+        }
+
+        if eventChunks.isEmpty {
+            let effectiveWatermark = serverWatermark ?? now
+            syncStatus = outbox.isEmpty ? .synced(effectiveWatermark) : .offline(pendingCount: outbox.count)
+            return true
+        }
+
+        for (chunkIndex, eventChunk) in eventChunks.enumerated() {
+            let request = SyncPushRequest(
+                events: eventChunk,
+                profiles: (chunkIndex == 0 && !profilesToPush.isEmpty) ? profilesToPush : nil
+            )
+
+            do {
+                let response = try await performAuthorized { token in
+                    try await apiClient.syncPush(request, accessToken: token)
+                }
+                let acceptedEvents = Set(response.acceptedEventIds)
+                let acceptedProfiles = Set(response.acceptedProfileIds)
+
+                outbox.removeAll { item in
+                    switch item.entityKind {
+                    case .event:
+                        return acceptedEvents.contains(item.entityId)
+                            && (pushedEventOutboxIds[item.entityId]?.contains(item.id) ?? false)
+                    case .profile:
+                        return acceptedProfiles.contains(item.entityId)
+                            && (pushedProfileOutboxIds[item.entityId]?.contains(item.id) ?? false)
+                    }
+                }
+                if let currentWatermark = serverWatermark {
+                    serverWatermark = max(currentWatermark, response.serverWatermark)
+                } else {
+                    serverWatermark = response.serverWatermark
+                }
+                lastSyncError = nil
+                persistState()
+            } catch BackendAPIError.unauthorized {
+                lastSyncError = "Session expired. Sign in again."
+                persistState()
+                return false
+            } catch {
+                for idx in outbox.indices {
+                    outbox[idx].retryCount += 1
+                }
+                lastSyncError = error.localizedDescription
+                syncStatus = .offline(pendingCount: outbox.count)
+                persistState()
+                return false
+            }
+        }
+
+        let effectiveWatermark = serverWatermark ?? now
+        syncStatus = outbox.isEmpty
+            ? .synced(effectiveWatermark)
+            : .offline(pendingCount: outbox.count)
+        return true
+    }
+
+    private static func epochMilliseconds(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000.0).rounded())
     }
 
     public func pullFromServer() async {
@@ -4611,12 +4853,16 @@ public final class BlythesLifeStore {
                 }
 
                 let previousWatermark = serverWatermark
-                serverWatermark = response.serverWatermark
+                if let previousWatermark {
+                    serverWatermark = max(previousWatermark, response.serverWatermark)
+                } else {
+                    serverWatermark = response.serverWatermark
+                }
 
                 if !response.hasMore {
                     break
                 }
-                if response.events.isEmpty && response.profiles.isEmpty && previousWatermark == response.serverWatermark {
+                if response.events.isEmpty && response.profiles.isEmpty && previousWatermark == serverWatermark {
                     break
                 }
             }
@@ -4627,6 +4873,9 @@ public final class BlythesLifeStore {
             syncStatus = outbox.isEmpty ? .synced(effectiveWatermark) : .offline(pendingCount: outbox.count)
             persistState()
             reschedulePumpNotifications()
+            if !outbox.isEmpty {
+                triggerBackgroundFlush()
+            }
         } catch BackendAPIError.unauthorized {
             lastSyncError = "Session expired. Sign in again."
         } catch {
@@ -4678,6 +4927,11 @@ public final class BlythesLifeStore {
                             || notification.entityType == "household_members"
                         {
                             await self.refreshHouseholdAsync()
+                        } else if (notification.entityType == "events" || notification.entityType == "event"),
+                                  let watermark = self.serverWatermark,
+                                  notification.updatedAt <= watermark
+                        {
+                            continue
                         } else {
                             await self.pullFromServer()
                         }
@@ -4842,7 +5096,36 @@ public final class BlythesLifeStore {
         return events.firstIndex(where: { $0.id == target.id })
     }
 
+    private static func nextMillisecond(after date: Date) -> Date {
+        let nextMs = epochMilliseconds(date) + 1
+        // Add +0.25ms sub-millisecond cushion so binary64 truncation in Foundation's
+        // ISO8601FormatStyle always serializes strictly greater than `date` on the wire.
+        let bumped = Date(timeIntervalSince1970: (Double(nextMs) + 0.25) / 1000.0)
+        return bumped > date ? bumped : date.addingTimeInterval(0.001)
+    }
+
+    private func nextMonotonicUpdatedAt(after existingUpdatedAt: Date? = nil) -> Date {
+        var candidate = now
+        if let existingUpdatedAt,
+           candidate <= existingUpdatedAt || Self.epochMilliseconds(candidate) <= Self.epochMilliseconds(existingUpdatedAt)
+        {
+            candidate = Self.nextMillisecond(after: existingUpdatedAt)
+        }
+        if let watermark = serverWatermark,
+           candidate <= watermark || Self.epochMilliseconds(candidate) <= Self.epochMilliseconds(watermark)
+        {
+            candidate = Self.nextMillisecond(after: watermark)
+        }
+        return candidate
+    }
+
+    private func pendingOutboxEventIDs() -> Set<UUID> {
+        Set(outbox.compactMap { $0.entityKind == .event ? $0.entityId : nil })
+    }
+
     private func reconcileActiveTimersFromEvents() {
+        let pendingOutboxEventIds = pendingOutboxEventIDs()
+
         // 1. Sleep / Nap live timer
         if let openSleep = latestOpenSleepEvent() {
             activeNapStart = openSleep.startedAt
@@ -4851,8 +5134,10 @@ public final class BlythesLifeStore {
         }
 
         // 2. Nursing live timer
-        if let openNursing = latestOpenNursingEvent(),
-           case .feeding(let meta) = openNursing.metadata
+        if let activeId = activeNursing?.eventId, pendingOutboxEventIds.contains(activeId) {
+            // Keep unsynced local nursing session authoritative until flushOutbox() delivers it.
+        } else if let openNursing = latestOpenNursingEvent(),
+                  case .feeding(let meta) = openNursing.metadata
         {
             activeNursing = ActiveNursingSession(
                 eventId: openNursing.id,
@@ -4868,8 +5153,10 @@ public final class BlythesLifeStore {
         }
 
         // 3. Pump live timer
-        if let openPump = latestOpenPumpEvent(),
-           case .pump(let meta) = openPump.metadata
+        if let activeId = activePump?.eventId, pendingOutboxEventIds.contains(activeId) {
+            // Keep unsynced local pump session authoritative until flushOutbox() delivers it.
+        } else if let openPump = latestOpenPumpEvent(),
+                  case .pump(let meta) = openPump.metadata
         {
             activePump = ActivePumpSession(
                 eventId: openPump.id,
@@ -4927,7 +5214,7 @@ public final class BlythesLifeStore {
             updated.startedAt = session.startedAt
             updated.endedAt = nil
             updated.metadata = .pump(liveMeta)
-            updated.updatedAt = now
+            updated.updatedAt = nextMonotonicUpdatedAt(after: events[idx].updatedAt)
             updated.updatedBy = currentUserId
             events[idx] = updated
             enqueueEventOutbox(updated, operation: .upsert)
@@ -4938,7 +5225,7 @@ public final class BlythesLifeStore {
             updated.startedAt = session.startedAt
             updated.endedAt = nil
             updated.metadata = .pump(liveMeta)
-            updated.updatedAt = now
+            updated.updatedAt = nextMonotonicUpdatedAt(after: events[idx].updatedAt)
             updated.updatedBy = currentUserId
             events[idx] = updated
             enqueueEventOutbox(updated, operation: .upsert)
@@ -4998,7 +5285,7 @@ public final class BlythesLifeStore {
             createdBy: currentUserId,
             updatedBy: currentUserId,
             createdAt: now,
-            updatedAt: now,
+            updatedAt: nextMonotonicUpdatedAt(),
             deletedAt: nil
         )
     }
@@ -5016,10 +5303,35 @@ public final class BlythesLifeStore {
     }
 
     private func appendEvents(_ newEvents: [EventDTO]) {
+        guard !newEvents.isEmpty else { return }
         events.append(contentsOf: newEvents)
-        for event in newEvents {
-            enqueueEventOutbox(event, operation: .upsert)
+
+        var outboxIndexByEventId: [UUID: Int] = [:]
+        outboxIndexByEventId.reserveCapacity(outbox.count + newEvents.count)
+        for (idx, item) in outbox.enumerated() where item.entityKind == .event {
+            if outboxIndexByEventId[item.entityId] == nil {
+                outboxIndexByEventId[item.entityId] = idx
+            }
         }
+
+        let encoder = BlythesLifeJSONCoding.makeEncoder()
+        for event in newEvents {
+            guard let data = try? encoder.encode(event) else { continue }
+            let item = SyncOutboxItem(
+                entityKind: .event,
+                entityId: event.id,
+                operation: .upsert,
+                payload: data,
+                createdAt: now
+            )
+            if let existingIdx = outboxIndexByEventId[event.id] {
+                outbox[existingIdx] = item
+            } else {
+                outboxIndexByEventId[event.id] = outbox.count
+                outbox.append(item)
+            }
+        }
+
         persistState()
         triggerBackgroundFlush()
     }
@@ -5035,13 +5347,27 @@ public final class BlythesLifeStore {
     }
 
     private func mergeRemoteEvents(_ remoteEvents: [EventDTO]) {
+        guard !remoteEvents.isEmpty else { return }
+        let pendingOutboxEventIds = pendingOutboxEventIDs()
+        var eventIndexById: [UUID: Int] = [:]
+        eventIndexById.reserveCapacity(events.count + remoteEvents.count)
+        for (idx, existing) in events.enumerated() {
+            if eventIndexById[existing.id] == nil {
+                eventIndexById[existing.id] = idx
+            }
+        }
+
         for remote in remoteEvents {
             guard remote.profileId == profile.id else { continue }
-            if let idx = events.firstIndex(where: { $0.id == remote.id }) {
+            if pendingOutboxEventIds.contains(remote.id) {
+                continue
+            }
+            if let idx = eventIndexById[remote.id] {
                 if remote.updatedAt >= events[idx].updatedAt {
                     events[idx] = remote
                 }
             } else {
+                eventIndexById[remote.id] = events.count
                 events.append(remote)
             }
         }
@@ -5107,6 +5433,10 @@ public final class BlythesLifeStore {
               sessionStage == .ready,
               (accessToken != nil || refreshToken != nil)
         else { return }
+        if isFlushingOutbox {
+            needsAnotherOutboxFlush = true
+            return
+        }
         Task { [weak self] in
             await self?.flushOutbox()
         }

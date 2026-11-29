@@ -95,7 +95,7 @@ open ios/BlythesLife.xcodeproj
 
 ### 2.3 Adaptive Multi-Device & 7-Day Rhythm Strip
 
-- **PiyoLog-Style 7-Day Vertical 24-Hour Rhythm Strip:** Dedicated `Rhythm` tab on iPhone and side-by-side companion pane on unfolded iPhone Duo / iPad; plots **Sleep blocks**, **Formula vs. Breast Milk bottles**, a dedicated high-contrast **Nursing** lane (with live timers and daily nursing duration totals), **Pump sessions**, **Meals**, and **Diapers** vertically by clock hour, displaying **daily total volume pumped** alongside **weekly pumped volume**, with tappable day columns opening that day's full event list and summary totals.
+- **PiyoLog-Style 7-Day Vertical 24-Hour Rhythm Strip:** Dedicated `Rhythm` tab on iPhone and side-by-side companion pane on unfolded iPhone Duo / iPad; plots **Sleep blocks**, **Formula vs. Breast Milk bottles**, a dedicated high-contrast **Nursing** lane (with live timers and daily nursing duration totals), **Pump sessions**, **Meals**, and **Diapers** vertically by clock hour, displaying **daily total volume pumped** alongside **weekly pumped volume**, with tappable day columns opening that day's full event list and summary totals, plus historical week browsing (`<` / `>`, horizontal swipe, or **Jump to Date** calendar picker) across imported Huckleberry and logged history.
 - **iPhone Duo Half-Folded Tabletop Nightstand Mode:** Top propped half displays live nap timer, Mini SweetSpot, and elapsed counters; horizontal hinge safe-zone separates giant sleepy-thumb bottom controls (`Start/Wake Nap`, `Log Bottle`, `Log Diaper`).
 - **First-Class Day & OLED Night Themes:** Warm paper Day theme (`#FAF6EF` ground) and true-black low-blue OLED Night theme (`#000000` ground) powered by canonical OKLCH tokens.
 

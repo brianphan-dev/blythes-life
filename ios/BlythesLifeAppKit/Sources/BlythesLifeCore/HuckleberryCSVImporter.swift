@@ -8,10 +8,19 @@ public enum HuckleberryCSVImporter: Sendable {
     public struct ParseSummary: Sendable, Equatable {
         public var events: [EventDTO]
         public var skippedRowCount: Int
+        public var duplicateRowCount: Int
+        public var unrecognizedRowCount: Int
 
-        public init(events: [EventDTO], skippedRowCount: Int) {
+        public init(
+            events: [EventDTO],
+            skippedRowCount: Int,
+            duplicateRowCount: Int = 0,
+            unrecognizedRowCount: Int = 0
+        ) {
             self.events = events
             self.skippedRowCount = skippedRowCount
+            self.duplicateRowCount = duplicateRowCount
+            self.unrecognizedRowCount = unrecognizedRowCount
         }
     }
 
@@ -44,10 +53,12 @@ public enum HuckleberryCSVImporter: Sendable {
 
         let columns = ColumnMap(header: headerRow)
         let tz = TimeZone(identifier: timezone) ?? .current
+        var timestampParser = TimestampParser(timeZone: tz)
         let now = Date()
 
         var events: [EventDTO] = []
-        var skipped = 0
+        var duplicates = 0
+        var unrecognized = 0
         var seenExternalIds: Set<String> = []
 
         for row in rows.dropFirst() {
@@ -65,12 +76,12 @@ public enum HuckleberryCSVImporter: Sendable {
             let rawEndLocation = columns.value(in: row, key: .endLocation)
             let rawNotes = columns.value(in: row, key: .notes)
 
-            guard !rawType.isEmpty, let startedAt = parseTimestamp(rawStart, timeZone: tz) else {
-                skipped += 1
+            guard !rawType.isEmpty, let startedAt = timestampParser.parse(rawStart) else {
+                unrecognized += 1
                 continue
             }
 
-            let parsedEnd = parseTimestamp(rawEnd, timeZone: tz)
+            let parsedEnd = timestampParser.parse(rawEnd)
             let durationMinutes = parseDurationMinutes(rawDuration)
             let effectiveEnd: Date? = {
                 if let parsedEnd, parsedEnd >= startedAt {
@@ -95,7 +106,7 @@ public enum HuckleberryCSVImporter: Sendable {
             )
 
             guard seenExternalIds.insert(externalId).inserted else {
-                skipped += 1
+                duplicates += 1
                 continue
             }
 
@@ -104,6 +115,7 @@ public enum HuckleberryCSVImporter: Sendable {
                 rawType: rawType,
                 startedAt: startedAt,
                 endedAt: effectiveEnd,
+                rawDuration: rawDuration,
                 durationMinutes: durationMinutes,
                 startCondition: rawStartCondition,
                 startLocation: rawStartLocation,
@@ -112,7 +124,7 @@ public enum HuckleberryCSVImporter: Sendable {
                 notes: trimmedNotes,
                 timeZone: tz
             ) else {
-                skipped += 1
+                unrecognized += 1
                 continue
             }
 
@@ -137,7 +149,12 @@ public enum HuckleberryCSVImporter: Sendable {
             events.append(event)
         }
 
-        return ParseSummary(events: events, skippedRowCount: skipped)
+        return ParseSummary(
+            events: events,
+            skippedRowCount: duplicates + unrecognized,
+            duplicateRowCount: duplicates,
+            unrecognizedRowCount: unrecognized
+        )
     }
 
     // MARK: - Deterministic External ID
@@ -185,6 +202,7 @@ public enum HuckleberryCSVImporter: Sendable {
         rawType: String,
         startedAt: Date,
         endedAt: Date?,
+        rawDuration: String,
         durationMinutes: Double?,
         startCondition: String,
         startLocation: String,
@@ -202,6 +220,7 @@ public enum HuckleberryCSVImporter: Sendable {
                 endedAt: endedAt,
                 startCondition: startCondition,
                 startLocation: startLocation,
+                endCondition: endCondition,
                 notes: notes,
                 timeZone: timeZone
             )
@@ -232,6 +251,7 @@ public enum HuckleberryCSVImporter: Sendable {
 
         case "diaper":
             return buildDiaper(
+                rawDuration: rawDuration,
                 startCondition: startCondition,
                 startLocation: startLocation,
                 endCondition: endCondition,
@@ -266,6 +286,30 @@ public enum HuckleberryCSVImporter: Sendable {
                 notes: notes
             )
 
+        case "growth":
+            return buildGrowth(
+                startCondition: startCondition,
+                startLocation: startLocation,
+                endCondition: endCondition,
+                notes: notes
+            )
+
+        case "temp", "temperature":
+            return buildTemperature(
+                startCondition: startCondition,
+                startLocation: startLocation,
+                endCondition: endCondition,
+                notes: notes
+            )
+
+        case "tummy time", "tummytime", "tummy":
+            return buildTummyTime(
+                startedAt: startedAt,
+                endedAt: endedAt,
+                durationMinutes: durationMinutes,
+                notes: notes
+            )
+
         case "note", "notes", "activity":
             let fallbackText = [startCondition, endCondition, notes ?? ""]
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -288,6 +332,7 @@ public enum HuckleberryCSVImporter: Sendable {
         endedAt: Date?,
         startCondition: String,
         startLocation: String,
+        endCondition: String,
         notes: String?,
         timeZone: TimeZone
     ) -> BuiltEvent {
@@ -319,11 +364,20 @@ public enum HuckleberryCSVImporter: Sendable {
             location = nil
         }
 
+        let mergedNotes: String? = {
+            guard let endCond = nonEmpty(endCondition) else { return notes }
+            guard let existing = notes else { return endCond }
+            if existing.localizedCaseInsensitiveContains(endCond) {
+                return existing
+            }
+            return "\(existing) · \(endCond)"
+        }()
+
         return BuiltEvent(
             type: .sleep,
             metadata: .sleep(SleepMetadata(sleepType: sleepType, location: location)),
             endedAt: endedAt,
-            notes: notes
+            notes: mergedNotes
         )
     }
 
@@ -343,6 +397,9 @@ public enum HuckleberryCSVImporter: Sendable {
 
         // Detect bottle volume across condition/location columns (Huckleberry varies by export version).
         let volume = fields.compactMap { parseVolumeFromField($0) }.first
+        let rawLeftSeconds = parseSideDurationSeconds(fields: fields, sideToken: "l")
+        let rawRightSeconds = parseSideDurationSeconds(fields: fields, sideToken: "r")
+
         let looksLikeBottle = rawType == "bottle"
             || combined.contains("bottle")
             || combined.contains("formula")
@@ -357,12 +414,14 @@ public enum HuckleberryCSVImporter: Sendable {
                     || combined.contains("breast")
                     || combined.contains("nurse")
                     || combined.contains("nursing")
+                    || rawLeftSeconds != nil
+                    || rawRightSeconds != nil
                     || durationMinutes != nil
             ))
 
         if looksLikeNursing {
-            let leftSeconds = parseSideDurationSeconds(fields: fields, sideToken: "l")
-            let rightSeconds = parseSideDurationSeconds(fields: fields, sideToken: "r")
+            let leftSeconds = rawLeftSeconds.flatMap { $0 > 0 ? $0 : nil }
+            let rightSeconds = rawRightSeconds.flatMap { $0 > 0 ? $0 : nil }
 
             let side: BreastSide
             if (leftSeconds ?? 0) > 0 && (rightSeconds ?? 0) > 0 {
@@ -381,8 +440,9 @@ public enum HuckleberryCSVImporter: Sendable {
                 if let durationMinutes, durationMinutes > 0 {
                     return durationMinutes
                 }
-                if let l = leftSeconds, let r = rightSeconds, (l + r) > 0 {
-                    return Double(l + r) / 60.0
+                let sideTotalSeconds = (leftSeconds ?? 0) + (rightSeconds ?? 0)
+                if sideTotalSeconds > 0 {
+                    return Double(sideTotalSeconds) / 60.0
                 }
                 if let endedAt, endedAt > startedAt {
                     return endedAt.timeIntervalSince(startedAt) / 60.0
@@ -448,6 +508,62 @@ public enum HuckleberryCSVImporter: Sendable {
         endLocation: String,
         notes: String?
     ) -> BuiltEvent {
+        let toMl: ((value: Double, unit: VolumeUnit)) -> Double = { parsed in
+            parsed.unit == .ml ? parsed.value : UnitConversion.ozToMl(parsed.value)
+        }
+
+        let startCondVol = parseVolumeFromField(startCondition)
+        let endCondVol = parseVolumeFromField(endCondition)
+
+        if let startCondVol, let endCondVol {
+            let leftMl = toMl(startCondVol)
+            let rightMl = toMl(endCondVol)
+            let displayUnit = startCondVol.unit
+            let totalMl: Double
+            if startCondVol.unit == .oz && endCondVol.unit == .oz {
+                totalMl = UnitConversion.ozToMl(startCondVol.value + endCondVol.value)
+            } else {
+                totalMl = ((leftMl + rightMl) * 10.0).rounded() / 10.0
+            }
+
+            let side: BreastSide
+            let leftAmountMl: Double?
+            let rightAmountMl: Double?
+            if leftMl > 0 && rightMl > 0 {
+                side = .both
+                leftAmountMl = leftMl
+                rightAmountMl = rightMl
+            } else if leftMl > 0 && rightMl == 0 {
+                side = .left
+                leftAmountMl = leftMl
+                rightAmountMl = nil
+            } else if rightMl > 0 && leftMl == 0 {
+                side = .right
+                leftAmountMl = nil
+                rightAmountMl = rightMl
+            } else {
+                side = .both
+                leftAmountMl = 0
+                rightAmountMl = 0
+            }
+
+            return BuiltEvent(
+                type: .pump,
+                metadata: .pump(
+                    PumpMetadata(
+                        amountMl: totalMl,
+                        displayUnit: displayUnit,
+                        side: side,
+                        durationMinutes: durationMinutes,
+                        leftAmountMl: leftAmountMl,
+                        rightAmountMl: rightAmountMl
+                    )
+                ),
+                endedAt: endedAt,
+                notes: notes
+            )
+        }
+
         let fields = [startCondition, startLocation, endCondition, endLocation]
         let combined = fields.joined(separator: " ").lowercased()
 
@@ -459,7 +575,7 @@ public enum HuckleberryCSVImporter: Sendable {
             totalMl = nil
         } else {
             let sumMl = parsedVolumes.reduce(0.0) { acc, item in
-                acc + (item.unit == .ml ? item.value : UnitConversion.ozToMl(item.value))
+                acc + toMl(item)
             }
             totalMl = (sumMl * 10.0).rounded() / 10.0
         }
@@ -491,24 +607,61 @@ public enum HuckleberryCSVImporter: Sendable {
     }
 
     private static func buildDiaper(
+        rawDuration: String,
         startCondition: String,
         startLocation: String,
         endCondition: String,
         notes: String?
     ) -> BuiltEvent {
+        let poopColor = parsePoopColor(in: [rawDuration, startCondition, startLocation, endCondition])
+        let poopConsistency = parsePoopConsistency(in: [startCondition, startLocation, endCondition])
+
+        let structuredText = [endCondition, startLocation, startCondition].joined(separator: " ")
         let combined = [startCondition, startLocation, endCondition, notes ?? ""].joined(separator: " ").lowercased()
         let hasBoth = combined.contains("both") || combined.contains("mixed")
         let hasPee = hasBoth || combined.contains("pee") || combined.contains("wet")
-        let hasPoop = hasBoth || combined.contains("poo") || combined.contains("poop") || combined.contains("dirty")
+        let hasPoop = hasBoth
+            || combined.contains("poo")
+            || combined.contains("poop")
+            || combined.contains("dirty")
+            || poopColor != nil
+            || poopConsistency != nil
         let rash = combined.contains("rash")
 
-        let detectedSize = parseDiaperSize(in: [endCondition, startLocation, startCondition].joined(separator: " "))
-        let peeSize = hasPee ? (parseDiaperSize(after: "pee", in: combined) ?? detectedSize ?? .medium) : nil
-        let poopSize = hasPoop ? (parseDiaperSize(after: "poo", in: combined) ?? detectedSize ?? .medium) : nil
+        let detectedSize = parseDiaperSize(in: structuredText)
+        let explicitPeeSize = parseDiaperSize(after: "pee", in: structuredText)
+            ?? parseDiaperSize(after: "pee", in: combined)
+        let explicitPoopSize = parseDiaperSize(after: "poop", in: structuredText)
+            ?? parseDiaperSize(after: "poo", in: structuredText)
+            ?? parseDiaperSize(after: "poop", in: combined)
+            ?? parseDiaperSize(after: "poo", in: combined)
+
+        let peeSize: DiaperSize?
+        let poopSize: DiaperSize?
+        if hasPee && hasPoop {
+            if explicitPeeSize != nil || explicitPoopSize != nil {
+                peeSize = explicitPeeSize ?? .medium
+                poopSize = explicitPoopSize ?? .medium
+            } else {
+                peeSize = detectedSize ?? .medium
+                poopSize = detectedSize ?? .medium
+            }
+        } else {
+            peeSize = hasPee ? (explicitPeeSize ?? detectedSize ?? .medium) : nil
+            poopSize = hasPoop ? (explicitPoopSize ?? detectedSize ?? .medium) : nil
+        }
 
         return BuiltEvent(
             type: .diaper,
-            metadata: .diaper(DiaperMetadata(peeSize: peeSize, poopSize: poopSize, rash: rash)),
+            metadata: .diaper(
+                DiaperMetadata(
+                    peeSize: peeSize,
+                    poopSize: poopSize,
+                    rash: rash,
+                    poopColor: poopColor,
+                    poopConsistency: poopConsistency
+                )
+            ),
             endedAt: nil,
             notes: notes
         )
@@ -585,15 +738,45 @@ public enum HuckleberryCSVImporter: Sendable {
         endCondition: String,
         notes: String?
     ) -> BuiltEvent {
-        let rawName = nonEmpty(startCondition) ?? nonEmpty(startLocation) ?? "Medicine"
+        let trimmedStartCond = nonEmpty(startCondition)
+        let trimmedStartLoc = nonEmpty(startLocation)
+        let trimmedEndCond = nonEmpty(endCondition)
+
+        let rawName: String
+        let doseSource: String
+        if let startCond = trimmedStartCond,
+           looksLikeDose(startCond),
+           let startLoc = trimmedStartLoc,
+           !looksLikeDose(startLoc)
+        {
+            rawName = startLoc
+            doseSource = startCond
+        } else if trimmedStartCond == nil,
+                  let startLoc = trimmedStartLoc,
+                  !looksLikeDose(startLoc)
+        {
+            rawName = startLoc
+            doseSource = trimmedEndCond ?? ""
+        } else {
+            rawName = trimmedStartCond ?? trimmedStartLoc ?? "Medicine"
+            doseSource = trimmedEndCond ?? trimmedStartLoc ?? ""
+        }
+
         let loweredName = rawName.lowercased()
-        let doseSource = nonEmpty(endCondition) ?? nonEmpty(startLocation) ?? ""
         let loweredDose = doseSource.lowercased()
 
+        let topicalKeywords = [
+            "cream", "ointment", "topical", "lotion", "balm",
+            "clotrimazole", "hydrocortisone", "aquaphor", "desitin", "zinc", "mupirocin"
+        ]
+        let supplementKeywords = [
+            "vitamin", "probiotic", "supplement", "iron", "dha", "biogaia"
+        ]
+
         let category: MedicineCategory
-        if loweredName.contains("cream") || loweredName.contains("ointment") || loweredName.contains("topical") {
+        if topicalKeywords.contains(where: { loweredName.contains($0) }) {
             category = .topical
-        } else if loweredName.contains("vitamin") || loweredName.contains("probiotic") || loweredName.contains("supplement") {
+        } else if supplementKeywords.contains(where: { loweredName.contains($0) }) {
             category = .supplement
         } else {
             category = .medicine
@@ -626,7 +809,174 @@ public enum HuckleberryCSVImporter: Sendable {
         )
     }
 
+    private static func buildGrowth(
+        startCondition: String,
+        startLocation: String,
+        endCondition: String,
+        notes: String?
+    ) -> BuiltEvent {
+        var parts: [String] = ["Growth"]
+        if let weightText = formatGrowthWeight(startCondition) {
+            parts.append(weightText)
+        }
+        if let heightText = formatGrowthHeight(startLocation) {
+            parts.append(heightText)
+        }
+        if let head = nonEmpty(endCondition) {
+            parts.append("Head: \(head)")
+        }
+        if let notes {
+            parts.append(notes)
+        }
+        return BuiltEvent(
+            type: .note,
+            metadata: .note(NoteMetadata()),
+            endedAt: nil,
+            notes: parts.joined(separator: " · ")
+        )
+    }
+
+    private static func buildTemperature(
+        startCondition: String,
+        startLocation: String,
+        endCondition: String,
+        notes: String?
+    ) -> BuiltEvent {
+        var parts: [String] = []
+        if let temp = nonEmpty(startCondition) {
+            parts.append("Temp: \(temp)")
+        } else if let tempLocation = nonEmpty(startLocation) {
+            parts.append("Temp: \(tempLocation)")
+        } else {
+            parts.append("Temp")
+        }
+        if let endCond = nonEmpty(endCondition) {
+            parts.append(endCond)
+        }
+        if let notes {
+            parts.append(notes)
+        }
+        return BuiltEvent(
+            type: .note,
+            metadata: .note(NoteMetadata()),
+            endedAt: nil,
+            notes: parts.joined(separator: " · ")
+        )
+    }
+
+    private static func buildTummyTime(
+        startedAt: Date,
+        endedAt: Date?,
+        durationMinutes: Double?,
+        notes: String?
+    ) -> BuiltEvent {
+        let effectiveDurationMinutes: Double? = {
+            if let durationMinutes, durationMinutes > 0 {
+                return durationMinutes
+            }
+            if let endedAt, endedAt > startedAt {
+                return endedAt.timeIntervalSince(startedAt) / 60.0
+            }
+            return nil
+        }()
+
+        var parts: [String] = ["Tummy time"]
+        if let dur = effectiveDurationMinutes, dur > 0 {
+            let roundedMinutes = max(1, Int(dur.rounded()))
+            parts.append("\(roundedMinutes) min")
+        }
+        if let notes {
+            parts.append(notes)
+        }
+        return BuiltEvent(
+            type: .note,
+            metadata: .note(NoteMetadata()),
+            endedAt: endedAt,
+            notes: parts.joined(separator: " · ")
+        )
+    }
+
     // MARK: - Field Parsing Helpers
+
+    private static func looksLikeDose(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return false }
+        guard first.isNumber || first == "." else { return false }
+        return UnitConversion.parseFlexibleNumber(trimmed) != nil
+    }
+
+    private static func formatGrowthWeight(_ raw: String) -> String? {
+        guard let trimmed = nonEmpty(raw) else { return nil }
+        let lowered = trimmed.lowercased()
+        if lowered.hasSuffix("lbs.oz") {
+            let numberPart = String(trimmed.dropLast(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let lbs = Double(numberPart), lbs.isFinite, lbs >= 0 {
+                let totalOz = Int((lbs * 16.0).rounded())
+                let wholeLbs = totalOz / 16
+                let remOz = totalOz % 16
+                if wholeLbs > 0 && remOz > 0 {
+                    return "Weight: \(wholeLbs) lb \(remOz) oz"
+                } else if wholeLbs > 0 {
+                    return "Weight: \(wholeLbs) lb"
+                } else {
+                    return "Weight: \(remOz) oz"
+                }
+            }
+        }
+        return "Weight: \(trimmed)"
+    }
+
+    private static func formatGrowthHeight(_ raw: String) -> String? {
+        guard let trimmed = nonEmpty(raw) else { return nil }
+        let lowered = trimmed.lowercased()
+        if lowered.hasSuffix("ft.in") {
+            let numberPart = String(trimmed.dropLast(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let ft = Double(numberPart), ft.isFinite, ft >= 0 {
+                let inches = (ft * 12.0 * 10.0).rounded() / 10.0
+                let formatted = FormattingHelpers.formatNumber(inches, maxFractionDigits: 1)
+                return "Height: \(formatted) in"
+            }
+        }
+        return "Height: \(trimmed)"
+    }
+
+    private static func parsePoopColor(in fields: [String]) -> PoopColor? {
+        for field in fields {
+            let tokens = field.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            for token in tokens {
+                switch token {
+                case "yellow": return .yellow
+                case "brown": return .brown
+                case "green": return .green
+                case "orange": return .orange
+                case "black": return .black
+                case "red": return .red
+                case "pale": return .pale
+                default: continue
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parsePoopConsistency(in fields: [String]) -> PoopConsistency? {
+        for field in fields {
+            let tokens = field.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            for token in tokens {
+                switch token {
+                case "watery": return .watery
+                case "runny": return .runny
+                case "seedy": return .seedy
+                case "loose", "soft", "mushy", "pasty": return .soft
+                case "solid", "firm": return .firm
+                case "hard", "pellet", "pellets": return .hard
+                case "mucous", "mucus", "mucousy": return .mucousy
+                default: continue
+                }
+            }
+        }
+        return nil
+    }
 
     private static func parseVolumeFromField(_ field: String) -> (value: Double, unit: VolumeUnit)? {
         let trimmed = field.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -699,9 +1049,69 @@ public enum HuckleberryCSVImporter: Sendable {
     }
 
     private static func parseDiaperSize(after keyword: String, in text: String) -> DiaperSize? {
-        guard let range = text.range(of: keyword) else { return nil }
-        let suffix = String(text[range.upperBound...]).prefix(16)
-        return parseDiaperSize(in: String(suffix))
+        let loweredText = text.lowercased()
+        let loweredKeyword = keyword.lowercased()
+        guard !loweredKeyword.isEmpty else { return nil }
+
+        var searchStart = loweredText.startIndex
+        while searchStart < loweredText.endIndex,
+              let range = loweredText.range(of: loweredKeyword, range: searchStart..<loweredText.endIndex)
+        {
+            searchStart = range.upperBound
+
+            if range.lowerBound > loweredText.startIndex {
+                let before = loweredText[loweredText.index(before: range.lowerBound)]
+                if before.isLetter || before.isNumber {
+                    continue
+                }
+            }
+            if range.upperBound < loweredText.endIndex {
+                let after = loweredText[range.upperBound]
+                if after.isLetter || after.isNumber {
+                    continue
+                }
+            }
+
+            var idx = range.upperBound
+            while idx < loweredText.endIndex {
+                let ch = loweredText[idx]
+                if ch.isWhitespace || ch == ":" || ch == "-" || ch == "=" {
+                    idx = loweredText.index(after: idx)
+                } else {
+                    break
+                }
+            }
+
+            let tokenStart = idx
+            while idx < loweredText.endIndex {
+                let ch = loweredText[idx]
+                if ch.isLetter || ch.isNumber {
+                    idx = loweredText.index(after: idx)
+                } else {
+                    break
+                }
+            }
+
+            guard tokenStart < idx else { continue }
+            let token = String(loweredText[tokenStart..<idx])
+            if let size = parseDiaperSizeToken(token) {
+                return size
+            }
+        }
+        return nil
+    }
+
+    private static func parseDiaperSizeToken(_ token: String) -> DiaperSize? {
+        switch token.lowercased() {
+        case "small", "s":
+            return .small
+        case "medium", "m":
+            return .medium
+        case "large", "l":
+            return .large
+        default:
+            return nil
+        }
     }
 
     private static func containsStandaloneToken(_ token: String, in text: String) -> Bool {
@@ -709,15 +1119,8 @@ public enum HuckleberryCSVImporter: Sendable {
         return words.contains { $0 == token }
     }
 
-    private static func parseTimestamp(_ raw: String, timeZone: TimeZone) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        if let iso = BlythesLifeJSONCoding.parseISO8601(trimmed) {
-            return iso
-        }
-
-        let formats = [
+    private struct TimestampParser {
+        private static let formats: [String] = [
             "yyyy-MM-dd HH:mm:ss",
             "yyyy-MM-dd HH:mm",
             "yyyy/MM/dd HH:mm:ss",
@@ -729,18 +1132,49 @@ public enum HuckleberryCSVImporter: Sendable {
             "MM/dd/yyyy HH:mm"
         ]
 
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = timeZone
+        private let formatters: [DateFormatter]
+        private var preferredIndex: Int?
 
-        for format in formats {
-            formatter.dateFormat = format
-            if let parsed = formatter.date(from: trimmed) {
+        init(timeZone: TimeZone) {
+            let locale = Locale(identifier: "en_US_POSIX")
+            let calendar = Calendar(identifier: .gregorian)
+            self.formatters = Self.formats.map { format in
+                let formatter = DateFormatter()
+                formatter.locale = locale
+                formatter.calendar = calendar
+                formatter.timeZone = timeZone
+                formatter.dateFormat = format
+                return formatter
+            }
+            self.preferredIndex = nil
+        }
+
+        mutating func parse(_ raw: String) -> Date? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+
+            if trimmed.contains("T") || trimmed.contains("t") || trimmed.hasSuffix("Z") {
+                if let iso = BlythesLifeJSONCoding.parseISO8601(trimmed) {
+                    return iso
+                }
+            }
+
+            if let idx = preferredIndex, let parsed = formatters[idx].date(from: trimmed) {
                 return parsed
             }
+
+            for (idx, formatter) in formatters.enumerated() where idx != preferredIndex {
+                if let parsed = formatter.date(from: trimmed) {
+                    preferredIndex = idx
+                    return parsed
+                }
+            }
+
+            if let iso = BlythesLifeJSONCoding.parseISO8601(trimmed) {
+                return iso
+            }
+            return nil
         }
-        return nil
     }
 
     private static func nonEmpty(_ text: String) -> String? {

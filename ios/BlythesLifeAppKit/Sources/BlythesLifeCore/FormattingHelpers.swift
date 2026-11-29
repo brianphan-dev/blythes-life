@@ -148,8 +148,14 @@ public enum FormattingHelpers: Sendable {
         return formatter.string(from: date)
     }
 
-    /// Formats a 7-day Rhythm week range header (e.g. `"Nov 19 – 25"` or `"Nov 28 – Dec 4"`).
-    public static func formatWeekRange(start: Date, end: Date, timeZone: TimeZone = .current) -> String {
+    /// Formats a 7-day Rhythm week range header (e.g. `"Nov 19 – 25"`, `"Nov 28 – Dec 4"`,
+    /// `"Dec 15 – 21, 2025"`, `"Nov 28 – Dec 4, 2025"`, or `"Dec 28, 2025 – Jan 3, 2026"`).
+    public static func formatWeekRange(
+        start: Date,
+        end: Date,
+        timeZone: TimeZone = .current,
+        referenceDate: Date? = nil
+    ) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         let monthDay = DateFormatter()
@@ -158,8 +164,21 @@ public enum FormattingHelpers: Sendable {
         monthDay.timeZone = timeZone
         monthDay.dateFormat = "MMM d"
 
-        let startComps = calendar.dateComponents([.month, .day], from: start)
-        let endComps = calendar.dateComponents([.month, .day], from: end)
+        let startComps = calendar.dateComponents([.year, .month, .day], from: start)
+        let endComps = calendar.dateComponents([.year, .month, .day], from: end)
+        let refYear = referenceDate.flatMap { calendar.dateComponents([.year], from: $0).year }
+
+        if let startYear = startComps.year, let endYear = endComps.year, startYear != endYear {
+            return "\(monthDay.string(from: start)), \(startYear) – \(monthDay.string(from: end)), \(endYear)"
+        }
+
+        if let refYear, let startYear = startComps.year, startYear != refYear {
+            if startComps.month == endComps.month, let endDay = endComps.day {
+                return "\(monthDay.string(from: start)) – \(endDay), \(startYear)"
+            }
+            return "\(monthDay.string(from: start)) – \(monthDay.string(from: end)), \(startYear)"
+        }
+
         if startComps.month == endComps.month, let endDay = endComps.day {
             return "\(monthDay.string(from: start)) – \(endDay)"
         }

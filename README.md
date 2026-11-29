@@ -75,6 +75,7 @@ open ios/BlythesLife.xcodeproj
   7. **Bath (`bath`):** Explicit **`Shampooed Hair?` (`Yes` / `No`)** toggle (`washed_hair: true | false`) + optional notes.
   8. **Meds & Care (`medicine`):** Generalized logger with quick-pick chips (`Vitamin D`, `Infant Tylenol`, `Butt Cream`, `Saline Drops`, `Gas Drops`, `Custom`), category (`medicine` | `supplement` | `topical`), **arbitrary decimal dose** + unit (`mL` | `drops` | `mg` — optional/omitted for topical care), and optional notes.
   9. **Note (`note`):** Free-text daily notes (manual or imported from paper sheet footers).
+  - **Previous-Date Logging & Editing:** Every log and edit sheet supports selecting a previous date via `BLDateField` alongside the time picker while keeping 1-tap `Now` / `5m ago` / `15m ago` chips when logging today; overnight sleep backdating resolves the previous evening cleanly.
   - *Every timeline entry is tappable for full editing or soft-deletion with an instant Undo toast.*
 - **Pump Notifications (Settings):** Configurable per-device local `UNUserNotificationCenter` pump interval reminders (e.g., every `2h–6h`), optional live timer target alerts, and optional quiet hours — scheduled entirely on-device without push server overhead.
 - **Sign in with Apple Onboarding Gate & Sample Preview:** Clean blank first launch requiring **Sign in with Apple** → **Create Household** (household name, baby name, and birth date) or **Join with One-Time Code** (awaiting Owner approval), plus an optional local **"Explore with sample data"** preview mode for open-source contributors and reviewers. Device posture simulation controls are compiled strictly under `#if DEBUG`.
@@ -93,9 +94,15 @@ open ios/BlythesLife.xcodeproj
   - **iPhone Duo Unfolded (7.6") & iPad:** Side-by-side left zoomable sheet / right draft cards respecting the physical fold crease (`GeometryProxy.reservedRegions(kind: .division)`).
   - Tap any card to highlight/zoom that region, resolve amber ambiguity chips (save stays locked until every included ambiguity is resolved), toggle duplicate skips, and confirm optional Vitamin D suggestions triggered by `+ VIT D` badges.
 
-### 2.3 Adaptive Multi-Device & 7-Day Rhythm Strip
+### 2.3 Adaptive Multi-Device & Multi-Range Rhythm
 
-- **PiyoLog-Style 7-Day Vertical 24-Hour Rhythm Strip:** Dedicated `Rhythm` tab on iPhone and side-by-side companion pane on unfolded iPhone Duo / iPad; plots **Sleep blocks**, **Formula vs. Breast Milk bottles**, a dedicated high-contrast **Nursing** lane (with live timers and daily nursing duration totals), **Pump sessions**, **Meals**, and **Diapers** vertically by clock hour, displaying **daily total volume pumped** alongside **weekly pumped volume**, with tappable day columns opening that day's full event list and summary totals, plus historical week browsing (`<` / `>`, horizontal swipe, or **Jump to Date** calendar picker) across imported Huckleberry and logged history.
+- **PiyoLog-Style Rhythm Strip & Multi-Range Navigation:** Dedicated `Rhythm` tab on iPhone and side-by-side companion pane on unfolded iPhone Duo / iPad with a `Week | Month | Year` segmented switcher, `<` / `>` period navigation (plus horizontal swipe in Week view), `Today` quick-return, and **Jump to Date** calendar picker across logged and imported Huckleberry history. The 7-day vertical 24-hour strip plots **Sleep blocks**, **Formula vs. Breast Milk bottles**, a dedicated high-contrast **Nursing** lane (with live timers and daily nursing totals), **Pump sessions** (with daily and weekly pumped volume), **Meals**, and **Diapers** by clock hour. Selecting any day opens its full event list, summary totals, and a direct **Add entry** button to log any of the 9 event types pre-filled to that date.
+- **Period Analytics, Category Breakdowns & Interactive Stacked Trend Charts:** Summarizes daily averages across completed logged days (excluding incomplete Today and empty gaps) with period-over-period comparison deltas (`vs prior wk / mo / yr`), interactive stacked trend charts, and four category breakdowns:
+  - **Sleep:** Day/night split, average and best longest night stretch, night wakings, typical bedtime/wake-up times, and average wake window.
+  - **Feeding:** Bottle volume, Breast Milk / Formula split, nursing time, sessions, and L/R balance, daytime feed gap, and solids meals and foods.
+  - **Pumping:** Daily output, net breast-milk surplus/deficit vs. bottles, L/R yield split, and output by time of day.
+  - **Diapers & Health:** Wet/dirty diapers per day, poop cadence and consistency, Vitamin D adherence, and baths/meds.
+- **Pediatrician Visit Snapshot:** Summary card for the active period with one-tap plain-text copy for checkups and caregiver handoffs.
 - **iPhone Duo Half-Folded Tabletop Nightstand Mode:** Top propped half displays live nap timer, Mini SweetSpot, and elapsed counters; horizontal hinge safe-zone separates giant sleepy-thumb bottom controls (`Start/Wake Nap`, `Log Bottle`, `Log Diaper`).
 - **First-Class Day & OLED Night Themes:** Warm paper Day theme (`#FAF6EF` ground) and true-black low-blue OLED Night theme (`#000000` ground) powered by canonical OKLCH tokens.
 

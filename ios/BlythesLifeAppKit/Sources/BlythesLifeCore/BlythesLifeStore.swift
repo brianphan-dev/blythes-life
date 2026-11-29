@@ -340,7 +340,12 @@ public final class BlythesLifeStore {
     public var profile: ProfileDTO
     public var household: HouseholdDTO
     public var currentUserId: UUID
-    public var events: [EventDTO]
+    public var events: [EventDTO] {
+        didSet {
+            eventsVersion &+= 1
+            periodSummaryCache.removeAll(keepingCapacity: true)
+        }
+    }
     public var activeNapStart: Date?
     public var activeNursing: ActiveNursingSession?
     public var activePump: ActivePumpSession?
@@ -417,6 +422,18 @@ public final class BlythesLifeStore {
     @ObservationIgnored private var isFlushingOutbox = false
     @ObservationIgnored private var needsAnotherOutboxFlush = false
     @ObservationIgnored private var outboxFlushWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private struct PeriodSummaryCacheKey: Hashable {
+        let eventsVersion: UInt64
+        let period: RhythmPeriod
+        let periodStart: Date
+        let todayStart: Date
+        let timeZoneIdentifier: String
+    }
+
+    private static let maxPeriodSummaryCacheEntries = 24
+    @ObservationIgnored private var eventsVersion: UInt64 = 0
+    @ObservationIgnored private var periodSummaryCache: [PeriodSummaryCacheKey: RhythmPeriodSummary] = [:]
 
     public init(
         storage: any LocalStateStorage = FileLocalStateStorage(),
@@ -1548,6 +1565,84 @@ public final class BlythesLifeStore {
 
     public var rhythmWeekPumpCount: Int {
         rhythmWeekPumpedSummary(for: rhythmWeekDays).count
+    }
+
+    // MARK: - Rhythm Period Analytics (Week | Month | Year)
+
+    public func rhythmPeriodSummary(
+        period: RhythmPeriod,
+        anchorDate: Date? = nil
+    ) -> RhythmPeriodSummary {
+        // Always register `@Observable` dependency on `events` even when serving from cache.
+        _ = events.count
+        let timeZone = profileTimeZone
+        let calendar = profileCalendar
+        let effectiveAnchor = anchorDate ?? now
+        let bounds = RhythmPeriodAnalytics.computePeriodBounds(
+            period: period,
+            anchorDate: effectiveAnchor,
+            now: now,
+            calendar: calendar,
+            timeZone: timeZone
+        )
+
+        let cacheKey = PeriodSummaryCacheKey(
+            eventsVersion: eventsVersion,
+            period: period,
+            periodStart: bounds.periodStart,
+            todayStart: bounds.todayStart,
+            timeZoneIdentifier: timeZone.identifier
+        )
+        if let cached = periodSummaryCache[cacheKey] {
+            return cached
+        }
+
+        let summary = RhythmPeriodAnalytics.summarize(
+            events: events,
+            period: period,
+            anchorDate: effectiveAnchor,
+            now: now,
+            timeZone: timeZone
+        )
+        if periodSummaryCache.count >= Self.maxPeriodSummaryCacheEntries {
+            periodSummaryCache.removeAll(keepingCapacity: true)
+        }
+        periodSummaryCache[cacheKey] = summary
+        return summary
+    }
+
+    public func rhythmPeriodAnchorForStepping(
+        _ period: RhythmPeriod,
+        from currentAnchor: Date?,
+        by delta: Int
+    ) -> Date? {
+        let calendar = profileCalendar
+        let todayStart = calendar.startOfDay(for: now)
+
+        switch period {
+        case .week:
+            let anchorDay = currentAnchor.map { min(calendar.startOfDay(for: $0), todayStart) } ?? todayStart
+            let target = calendar.date(byAdding: .day, value: delta * 7, to: anchorDay) ?? anchorDay
+            return target >= todayStart ? nil : target
+
+        case .month:
+            let currentMonthStart = RhythmPeriodAnalytics.startOfMonth(for: todayStart, calendar: calendar)
+            let anchorMonthStart: Date = currentAnchor.map {
+                let clampedDay = min(calendar.startOfDay(for: $0), todayStart)
+                return min(RhythmPeriodAnalytics.startOfMonth(for: clampedDay, calendar: calendar), currentMonthStart)
+            } ?? currentMonthStart
+            let targetMonthStart = calendar.date(byAdding: .month, value: delta, to: anchorMonthStart) ?? anchorMonthStart
+            return targetMonthStart >= currentMonthStart ? nil : targetMonthStart
+
+        case .year:
+            let currentYearStart = RhythmPeriodAnalytics.startOfYear(for: todayStart, calendar: calendar)
+            let anchorYearStart: Date = currentAnchor.map {
+                let clampedDay = min(calendar.startOfDay(for: $0), todayStart)
+                return min(RhythmPeriodAnalytics.startOfYear(for: clampedDay, calendar: calendar), currentYearStart)
+            } ?? currentYearStart
+            let targetYearStart = calendar.date(byAdding: .year, value: delta, to: anchorYearStart) ?? anchorYearStart
+            return targetYearStart >= currentYearStart ? nil : targetYearStart
+        }
     }
 
     public var earliestEventDate: Date? {

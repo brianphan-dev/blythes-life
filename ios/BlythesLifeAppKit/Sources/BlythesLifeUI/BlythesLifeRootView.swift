@@ -433,7 +433,8 @@ private struct BlythesLifeRootShell: View {
         case .rhythm:
             RhythmView(
                 store: store,
-                onEditEvent: openEditSheet
+                onEditEvent: openEditSheet,
+                onAddEvent: openLogSheetForDate
             )
         case .sheets:
             SheetsView(
@@ -450,6 +451,11 @@ private struct BlythesLifeRootShell: View {
     private func openLogSheet(_ kind: BLEventKind) {
         store.dismissToast()
         activeSheet = LogSheetRequest(kind: kind, editingEvent: nil)
+    }
+
+    private func openLogSheetForDate(_ kind: BLEventKind, on date: Date) {
+        store.dismissToast()
+        activeSheet = LogSheetRequest(kind: kind, editingEvent: nil, initialDate: date)
     }
 
     private func openEditSheet(_ event: EventDTO) {

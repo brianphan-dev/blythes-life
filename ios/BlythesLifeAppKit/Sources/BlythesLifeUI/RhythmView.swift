@@ -3,9 +3,9 @@ import BlythesLifeDesignSystem
 import BlythesLifeShared
 import SwiftUI
 
-/// PiyoLog-inspired 7-day vertical 24-hour Rhythm strip with past-week navigation,
-/// Jump to Date calendar sheet, interactive day selection, daily totals card,
-/// and side-by-side selected-day event list on iPad and unfolded iPhone Duo.
+/// PiyoLog-inspired Rhythm workspace supporting Week (7-day vertical 24-hour strip + averages),
+/// Month and Year interactive trend charts, Pediatrician Visit Snapshot, Jump to Date calendar sheet,
+/// past-day entry logging, and adaptive side-by-side split layout on iPad and unfolded iPhone Duo.
 @MainActor
 public struct RhythmView: View {
     private struct JumpToDateSnapshot: Equatable, Sendable {
@@ -13,6 +13,11 @@ public struct RhythmView: View {
         let earliestDate: Date?
         let todayDate: Date
         let timeZone: TimeZone
+    }
+
+    private struct AddEntrySnapshot: Equatable, Sendable {
+        let date: Date
+        let subtitle: String
     }
 
     private static let hourMarkers: [(hour: Int, label: String)] = [
@@ -32,50 +37,91 @@ public struct RhythmView: View {
 
     private let store: BlythesLifeStore
     private let onEditEvent: (EventDTO) -> Void
+    private let onAddEvent: ((BLEventKind, Date) -> Void)?
 
-    @State private var weekEndDate: Date? = nil
+    @State private var selectedPeriod: RhythmPeriod = .week
+    @State private var periodAnchorDate: Date? = nil
     @State private var selectedDayIndex: Int = 6
     @State private var isJumpToDateSheetOpen: Bool = false
     @State private var jumpToDateSnapshot: JumpToDateSnapshot? = nil
+    @State private var addEntryDate: Date? = nil
+    @State private var addEntrySnapshot: AddEntrySnapshot? = nil
 
     public init(
         store: BlythesLifeStore,
-        onEditEvent: @escaping (EventDTO) -> Void
+        onEditEvent: @escaping (EventDTO) -> Void,
+        onAddEvent: ((BLEventKind, Date) -> Void)? = nil
     ) {
         self.store = store
         self.onEditEvent = onEditEvent
+        self.onAddEvent = onAddEvent
     }
 
-    private var isCurrentWeek: Bool {
-        guard let weekEndDate else { return true }
+    private var isCurrentPeriod: Bool {
+        guard let periodAnchorDate else { return true }
         let cal = store.profileCalendar
         let todayStart = cal.startOfDay(for: store.now)
-        let anchorStart = cal.startOfDay(for: weekEndDate)
-        return anchorStart >= todayStart || cal.isDate(weekEndDate, inSameDayAs: store.now)
+        let anchorStart = cal.startOfDay(for: periodAnchorDate)
+        switch selectedPeriod {
+        case .week:
+            return anchorStart >= todayStart || cal.isDate(periodAnchorDate, inSameDayAs: store.now)
+        case .month:
+            let todayComps = cal.dateComponents([.year, .month], from: todayStart)
+            let anchorComps = cal.dateComponents([.year, .month], from: anchorStart)
+            if let cy = todayComps.year, let cm = todayComps.month,
+               let ay = anchorComps.year, let am = anchorComps.month
+            {
+                return ay > cy || (ay == cy && am >= cm)
+            }
+            return anchorStart >= todayStart
+        case .year:
+            return cal.component(.year, from: anchorStart) >= cal.component(.year, from: todayStart)
+        }
+    }
+
+    private var jumpToDateActionTitle: String {
+        switch selectedPeriod {
+        case .week: "Show week"
+        case .month: "Show month"
+        case .year: "Show year"
+        }
     }
 
     public var body: some View {
-        let clampedWeekEnd: Date? = isCurrentWeek ? nil : weekEndDate
-        let days = clampedWeekEnd.map { store.rhythmWeekDays(endingOn: $0) } ?? store.rhythmWeekDays
-        let weekTitle = store.rhythmWeekRangeTitle(for: days)
-        let weekPumped = store.rhythmWeekPumpedSummary(for: days)
+        let clampedAnchor: Date? = isCurrentPeriod ? nil : periodAnchorDate
+        let periodSummary = store.rhythmPeriodSummary(
+            period: selectedPeriod,
+            anchorDate: clampedAnchor
+        )
+
+        let days: [RhythmDaySummary] = selectedPeriod == .week
+            ? (clampedAnchor.map { store.rhythmWeekDays(endingOn: $0) } ?? store.rhythmWeekDays)
+            : []
+        let weekPumped: (oz: Double, ml: Double, count: Int) = selectedPeriod == .week
+            ? store.rhythmWeekPumpedSummary(for: days)
+            : (oz: 0, ml: 0, count: 0)
         let clampedIndex = days.isEmpty ? 0 : min(max(0, selectedDayIndex), days.count - 1)
         let selectedDay = days.isEmpty ? nil : days[clampedIndex]
 
         return ZStack {
             HingeSplitContainer(
-                padLeadingRatio: 0.56,
+                padLeadingRatio: selectedPeriod == .week ? 0.56 : 0.50,
                 leading: {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
                             headerView(
-                                weekTitle: weekTitle,
+                                rangeTitle: periodSummary.rangeTitle,
                                 weekPumped: weekPumped,
                                 selectedDayDate: selectedDay?.date
                             )
                             .padding(.horizontal, -BLSpacing.screenGutter)
-                            legendView
-                            rhythmChart(days: days, selectedIndex: clampedIndex, chartHeight: 432)
+
+                            if selectedPeriod == .week {
+                                legendView
+                                rhythmChart(days: days, selectedIndex: clampedIndex, chartHeight: 432)
+                            } else {
+                                RhythmPeriodSplitLeadingColumn(summary: periodSummary, store: store)
+                            }
                         }
                         .padding(.horizontal, BLSpacing.screenGutter)
                         .padding(.bottom, BLSpacing.space6)
@@ -86,12 +132,20 @@ public struct RhythmView: View {
                 trailing: {
                     ScrollView {
                         VStack(alignment: .leading, spacing: BLSpacing.space4) {
-                            if let selectedDay {
-                                dayTotalsCard(
-                                    day: selectedDay,
-                                    showPumpedRow: selectedDay.pumpCount > 0 || weekPumped.count > 0
+                            if selectedPeriod == .week {
+                                RhythmWeekAveragesCard(summary: periodSummary, store: store)
+                                if let selectedDay {
+                                    dayTotalsCard(
+                                        day: selectedDay,
+                                        showPumpedRow: selectedDay.pumpCount > 0 || weekPumped.count > 0
+                                    )
+                                    selectedDayEventsSection(day: selectedDay)
+                                }
+                            } else {
+                                RhythmPeriodSplitTrailingColumn(
+                                    summary: periodSummary,
+                                    unit: store.preferredUnit
                                 )
-                                selectedDayEventsSection(day: selectedDay)
                             }
                         }
                         .padding(.horizontal, BLSpacing.screenGutter)
@@ -104,23 +158,29 @@ public struct RhythmView: View {
                 compact: {
                     VStack(spacing: 0) {
                         headerView(
-                            weekTitle: weekTitle,
+                            rangeTitle: periodSummary.rangeTitle,
                             weekPumped: weekPumped,
                             selectedDayDate: selectedDay?.date
                         )
 
                         ScrollView {
                             VStack(alignment: .leading, spacing: 0) {
-                                legendView
-                                rhythmChart(days: days, selectedIndex: clampedIndex, chartHeight: 384)
-                                if let selectedDay {
-                                    dayTotalsCard(
-                                        day: selectedDay,
-                                        showPumpedRow: selectedDay.pumpCount > 0 || weekPumped.count > 0
-                                    )
-                                    .padding(.top, BLSpacing.space3)
-                                    selectedDayEventsSection(day: selectedDay)
+                                if selectedPeriod == .week {
+                                    legendView
+                                    rhythmChart(days: days, selectedIndex: clampedIndex, chartHeight: 384)
+                                    RhythmWeekAveragesCard(summary: periodSummary, store: store)
                                         .padding(.top, BLSpacing.space3)
+                                    if let selectedDay {
+                                        dayTotalsCard(
+                                            day: selectedDay,
+                                            showPumpedRow: selectedDay.pumpCount > 0 || weekPumped.count > 0
+                                        )
+                                        .padding(.top, BLSpacing.space3)
+                                        selectedDayEventsSection(day: selectedDay)
+                                            .padding(.top, BLSpacing.space3)
+                                    }
+                                } else {
+                                    RhythmPeriodOverviewView(summary: periodSummary, store: store)
                                 }
                             }
                             .padding(.horizontal, BLSpacing.screenGutter)
@@ -139,6 +199,7 @@ public struct RhythmView: View {
                     earliestDate: snapshot.earliestDate,
                     todayDate: snapshot.todayDate,
                     timeZone: snapshot.timeZone,
+                    actionTitle: jumpToDateActionTitle,
                     onClose: {
                         isJumpToDateSheetOpen = false
                     },
@@ -153,6 +214,23 @@ public struct RhythmView: View {
                 )
                 .zIndex(10)
             }
+
+            if addEntryDate != nil, let snapshot = addEntrySnapshot {
+                AddEntryKindSheet(
+                    subtitle: snapshot.subtitle,
+                    onClose: {
+                        addEntryDate = nil
+                        addEntrySnapshot = nil
+                    },
+                    onSelectKind: { kind in
+                        let targetDate = snapshot.date
+                        addEntryDate = nil
+                        addEntrySnapshot = nil
+                        onAddEvent?(kind, targetDate)
+                    }
+                )
+                .zIndex(15)
+            }
         }
         .background(theme.bgApp)
     }
@@ -160,23 +238,24 @@ public struct RhythmView: View {
     // MARK: - Header & Legend
 
     private func headerView(
-        weekTitle: String,
+        rangeTitle: String,
         weekPumped: (oz: Double, ml: Double, count: Int),
         selectedDayDate: Date?
     ) -> some View {
         let unit = store.preferredUnit
-        let dateRangeAndPumpedLabel: String = {
-            if weekPumped.count > 0 {
+        let dateRangeLabel: String = {
+            if selectedPeriod == .week && weekPumped.count > 0 {
                 let pumpedWeekText = FormattingHelpers.formatAmount(
                     unit == .oz ? weekPumped.oz : weekPumped.ml,
                     unit: unit
                 )
-                return "\(weekTitle) · \(pumpedWeekText) pumped"
+                return "\(rangeTitle) · \(pumpedWeekText) pumped"
             }
-            return weekTitle
+            return rangeTitle
         }()
+        let periodLower = selectedPeriod.title.lowercased()
 
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: 0) {
             Button {
                 openJumpToDateSheet(selectedDayDate: selectedDayDate)
             } label: {
@@ -184,7 +263,7 @@ public struct RhythmView: View {
                     Image(systemName: BLSymbol.calendar)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(theme.accentText)
-                    Text(dateRangeAndPumpedLabel)
+                    Text(dateRangeLabel)
                         .blMicroLabel(color: theme.textSecondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
@@ -192,11 +271,12 @@ public struct RhythmView: View {
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(theme.textTertiary)
                 }
-                .frame(minHeight: 28, alignment: .leading)
+                .frame(minHeight: BLHitTarget.min, alignment: .bottomLeading)
+                .padding(.bottom, 2)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Jump to date, \(weekTitle)")
+            .accessibilityLabel("Jump to date, \(rangeTitle)")
 
             HStack(alignment: .center, spacing: BLSpacing.space2) {
                 Text("Rhythm")
@@ -208,32 +288,40 @@ public struct RhythmView: View {
                 Spacer(minLength: BLSpacing.space2)
 
                 HStack(spacing: BLSpacing.space2) {
-                    if !isCurrentWeek {
+                    if !isCurrentPeriod {
                         BLButton("Today", variant: .secondary, size: .sm) {
                             jumpToToday()
                         }
+                        .frame(minHeight: BLHitTarget.min)
                     }
 
                     BLIconButton(
                         icon: "chevron.left",
-                        label: "Previous week",
+                        label: "Previous \(periodLower)",
                         variant: .outline
                     ) {
-                        stepWeek(by: -1)
+                        stepPeriod(by: -1)
                     }
 
                     BLIconButton(
                         icon: "chevron.right",
-                        label: "Next week",
+                        label: "Next \(periodLower)",
                         variant: .outline
                     ) {
-                        stepWeek(by: 1)
+                        stepPeriod(by: 1)
                     }
-                    .disabled(isCurrentWeek)
+                    .disabled(isCurrentPeriod)
                 }
             }
+
+            BLSegmentedControl(
+                options: RhythmPeriod.allCases,
+                selection: $selectedPeriod,
+                size: .sm,
+                isBlock: true
+            ) { $0.title }
+            .padding(.top, BLSpacing.space3)
         }
-        .padding(.top, 6)
         .padding(.horizontal, BLSpacing.screenGutter)
         .padding(.bottom, BLSpacing.space3)
     }
@@ -365,9 +453,9 @@ public struct RhythmView: View {
                     let dy = value.translation.height
                     guard abs(dx) > 48, abs(dx) > abs(dy) * 1.5 else { return }
                     if dx > 0 {
-                        stepWeek(by: -1)
-                    } else if !isCurrentWeek {
-                        stepWeek(by: 1)
+                        stepPeriod(by: -1)
+                    } else if !isCurrentPeriod {
+                        stepPeriod(by: 1)
                     }
                 }
         )
@@ -513,14 +601,26 @@ public struct RhythmView: View {
     private func selectedDayEventsSection(day: RhythmDaySummary) -> some View {
         let dayEvents = store.events(onDayOf: day.date)
         let noun = dayEvents.count == 1 ? "entry" : "entries"
+        let countCaption = dayEvents.isEmpty
+            ? "0 entries"
+            : "\(dayEvents.count) \(noun) · tap to edit"
 
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(day.headerLabel)
-                    .blMicroLabel()
-                Spacer()
-                Text("\(dayEvents.count) \(noun) · tap to edit")
-                    .blMicroLabel()
+            HStack(alignment: .center, spacing: BLSpacing.space2) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(day.headerLabel)
+                        .blMicroLabel()
+                    Text(countCaption)
+                        .blMicroLabel(color: theme.textTertiary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if onAddEvent != nil {
+                    BLButton("Add entry", variant: .secondary, size: .sm, icon: "plus") {
+                        openAddEntrySheet(for: day)
+                    }
+                    .frame(minHeight: BLHitTarget.min)
+                }
             }
             .padding(.top, BLSpacing.space2)
             .padding(.bottom, BLSpacing.space2)
@@ -530,10 +630,18 @@ public struct RhythmView: View {
                 .frame(height: BLSpacing.borderWidth)
 
             if dayEvents.isEmpty {
-                Text("No entries logged on this day")
-                    .blTextRole(.callout)
-                    .foregroundStyle(theme.textSecondary)
-                    .padding(.vertical, BLSpacing.space4)
+                VStack(alignment: .leading, spacing: BLSpacing.space3) {
+                    Text("No entries logged on this day")
+                        .blTextRole(.callout)
+                        .foregroundStyle(theme.textSecondary)
+
+                    if onAddEvent != nil {
+                        BLButton("Add entry", variant: .secondary, size: .md, icon: "plus") {
+                            openAddEntrySheet(for: day)
+                        }
+                    }
+                }
+                .padding(.vertical, BLSpacing.space4)
             } else {
                 LazyVStack(spacing: 0) {
                     ForEach(dayEvents) { event in
@@ -556,12 +664,21 @@ public struct RhythmView: View {
         }
     }
 
-    // MARK: - Week Navigation & Helpers
+    // MARK: - Period Navigation & Helpers
+
+    private func openAddEntrySheet(for day: RhythmDaySummary) {
+        let subtitle = day.isToday ? "Today" : day.headerLabel
+        addEntrySnapshot = AddEntrySnapshot(date: day.date, subtitle: subtitle)
+        addEntryDate = day.date
+    }
 
     private func openJumpToDateSheet(selectedDayDate: Date?) {
         let now = store.now
+        let initial = selectedPeriod == .week
+            ? (selectedDayDate ?? periodAnchorDate ?? now)
+            : (periodAnchorDate ?? now)
         jumpToDateSnapshot = JumpToDateSnapshot(
-            initialDate: selectedDayDate ?? now,
+            initialDate: initial,
             earliestDate: store.earliestEventDate,
             todayDate: now,
             timeZone: store.profileTimeZone
@@ -571,24 +688,21 @@ public struct RhythmView: View {
 
     private func jumpToToday() {
         withAnimation(BLMotion.easeOut(duration: BLMotion.fast, reducedMotion: reduceMotion)) {
-            weekEndDate = nil
+            periodAnchorDate = nil
             selectedDayIndex = 6
         }
     }
 
-    private func stepWeek(by deltaWeeks: Int) {
-        let cal = store.profileCalendar
-        let todayStart = cal.startOfDay(for: store.now)
-        let currentAnchor = weekEndDate.map { cal.startOfDay(for: $0) } ?? todayStart
-        let target = cal.date(byAdding: .day, value: deltaWeeks * 7, to: currentAnchor) ?? currentAnchor
-
+    private func stepPeriod(by delta: Int) {
+        let nextAnchor = store.rhythmPeriodAnchorForStepping(
+            selectedPeriod,
+            from: periodAnchorDate,
+            by: delta
+        )
         withAnimation(BLMotion.easeOut(duration: BLMotion.fast, reducedMotion: reduceMotion)) {
-            if target >= todayStart {
-                weekEndDate = nil
-                selectedDayIndex = 6
-            } else {
-                weekEndDate = target
-                selectedDayIndex = min(max(0, selectedDayIndex), 6)
+            periodAnchorDate = nextAnchor
+            if selectedPeriod == .week {
+                selectedDayIndex = nextAnchor == nil ? 6 : min(max(0, selectedDayIndex), 6)
             }
         }
     }
@@ -597,22 +711,43 @@ public struct RhythmView: View {
         let cal = store.profileCalendar
         let todayStart = cal.startOfDay(for: store.now)
         let chosenDay = min(cal.startOfDay(for: targetDate), todayStart)
-        let currentWeekStart = cal.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
 
         withAnimation(BLMotion.easeOut(duration: BLMotion.fast, reducedMotion: reduceMotion)) {
-            if chosenDay >= currentWeekStart {
-                weekEndDate = nil
-                let diff = cal.dateComponents([.day], from: currentWeekStart, to: chosenDay).day ?? 6
-                selectedDayIndex = min(max(0, diff), 6)
-            } else {
-                let centeredEnd = min(
-                    todayStart,
-                    cal.date(byAdding: .day, value: 3, to: chosenDay) ?? chosenDay
-                )
-                weekEndDate = (centeredEnd >= todayStart) ? nil : centeredEnd
-                let windowStart = cal.date(byAdding: .day, value: -6, to: centeredEnd) ?? centeredEnd
-                let diff = cal.dateComponents([.day], from: windowStart, to: chosenDay).day ?? 3
-                selectedDayIndex = min(max(0, diff), 6)
+            switch selectedPeriod {
+            case .week:
+                let currentWeekStart = cal.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
+                if chosenDay >= currentWeekStart {
+                    periodAnchorDate = nil
+                    let diff = cal.dateComponents([.day], from: currentWeekStart, to: chosenDay).day ?? 6
+                    selectedDayIndex = min(max(0, diff), 6)
+                } else {
+                    let centeredEnd = min(
+                        todayStart,
+                        cal.date(byAdding: .day, value: 3, to: chosenDay) ?? chosenDay
+                    )
+                    periodAnchorDate = (centeredEnd >= todayStart) ? nil : centeredEnd
+                    let windowStart = cal.date(byAdding: .day, value: -6, to: centeredEnd) ?? centeredEnd
+                    let diff = cal.dateComponents([.day], from: windowStart, to: chosenDay).day ?? 3
+                    selectedDayIndex = min(max(0, diff), 6)
+                }
+
+            case .month:
+                let currentMonth = cal.dateComponents([.year, .month], from: todayStart)
+                let chosenMonth = cal.dateComponents([.year, .month], from: chosenDay)
+                if currentMonth.year == chosenMonth.year && currentMonth.month == chosenMonth.month {
+                    periodAnchorDate = nil
+                } else {
+                    periodAnchorDate = chosenDay
+                }
+
+            case .year:
+                let currentYear = cal.component(.year, from: todayStart)
+                let chosenYear = cal.component(.year, from: chosenDay)
+                if chosenYear >= currentYear {
+                    periodAnchorDate = nil
+                } else {
+                    periodAnchorDate = chosenDay
+                }
             }
         }
     }
@@ -760,6 +895,7 @@ private struct JumpToDateSheet: View {
     private let upperBound: Date
     private let timeZone: TimeZone
     private let formattedEarliestDate: String?
+    private let actionTitle: String
     private let onClose: () -> Void
     private let onSelectToday: () -> Void
     private let onSelectDate: (Date) -> Void
@@ -771,11 +907,13 @@ private struct JumpToDateSheet: View {
         earliestDate: Date?,
         todayDate: Date,
         timeZone: TimeZone,
+        actionTitle: String,
         onClose: @escaping () -> Void,
         onSelectToday: @escaping () -> Void,
         onSelectDate: @escaping (Date) -> Void
     ) {
         self.timeZone = timeZone
+        self.actionTitle = actionTitle
         self.onClose = onClose
         self.onSelectToday = onSelectToday
         self.onSelectDate = onSelectDate
@@ -850,7 +988,7 @@ private struct JumpToDateSheet: View {
                         onSelectToday()
                     }
 
-                    BLButton("Show week", variant: .primary, size: .lg, isBlock: true) {
+                    BLButton(actionTitle, variant: .primary, size: .lg, isBlock: true) {
                         onSelectDate(selectedDate)
                     }
                 }
@@ -865,5 +1003,62 @@ private struct JumpToDateSheet: View {
         formatter.timeZone = timeZone
         formatter.dateFormat = "MMM d, yyyy"
         return formatter.string(from: date)
+    }
+}
+
+// MARK: - Add Entry Kind Sheet
+
+/// Clock-isolated kind picker sheet allowing a parent to add any of the 9 daily-care event
+/// kinds directly to any selected day in Rhythm.
+@MainActor
+private struct AddEntryKindSheet: View {
+    @Environment(\.blTheme) private var theme
+
+    let subtitle: String
+    let onClose: () -> Void
+    let onSelectKind: (BLEventKind) -> Void
+
+    private let columns = Array(
+        repeating: GridItem(.flexible(), spacing: BLSpacing.space2),
+        count: 3
+    )
+
+    var body: some View {
+        BLSheetContainer(
+            isPresented: true,
+            title: "Add entry",
+            showScrim: true,
+            onClose: onClose,
+            icon: {
+                ZStack {
+                    RoundedRectangle(cornerRadius: BLRadius.sm, style: .continuous)
+                        .fill(theme.accentSoft)
+
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(theme.accentText)
+                }
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
+            },
+            content: {
+                VStack(alignment: .leading, spacing: BLSpacing.space3) {
+                    Text(subtitle)
+                        .blMicroLabel(color: theme.textSecondary)
+
+                    LazyVGrid(columns: columns, spacing: BLSpacing.space2) {
+                        ForEach(BLEventKind.allCases) { kind in
+                            BLQuickTile(
+                                kind: kind,
+                                label: kind.displayLabel,
+                                size: .sm
+                            ) {
+                                onSelectKind(kind)
+                            }
+                        }
+                    }
+                }
+            }
+        )
     }
 }

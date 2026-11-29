@@ -106,6 +106,56 @@ public enum FormattingHelpers: Sendable {
         }
     }
 
+    /// Formats a signed duration delta such as `"+35m"`, `"-1h 10m"`, or `"+2h 5m"`.
+    /// Returns `nil` when the rounded magnitude is less than 1 minute.
+    public static func formatSignedDurationDelta(minutes: Double) -> String? {
+        guard minutes.isFinite else { return nil }
+        let rounded = Int(minutes.rounded())
+        guard abs(rounded) >= 1 else { return nil }
+        let sign = rounded > 0 ? "+" : "-"
+        let magnitude = abs(rounded)
+        let hours = magnitude / 60
+        let remainder = magnitude % 60
+        if hours > 0 {
+            return remainder > 0 ? "\(sign)\(hours)h \(remainder)m" : "\(sign)\(hours)h"
+        }
+        return "\(sign)\(remainder)m"
+    }
+
+    /// Formats a signed volume delta such as `"+1.4 oz"` or `"-25 mL"`.
+    /// Returns `nil` when the rounded value is zero.
+    public static func formatSignedAmountDelta(_ value: Double, unit: VolumeUnit) -> String? {
+        guard value.isFinite else { return nil }
+        let sign = value >= 0 ? "+" : "-"
+        switch unit {
+        case .oz:
+            let roundedAbs = (abs(value) * 10.0).rounded() / 10.0
+            guard roundedAbs > 0 else { return nil }
+            return "\(sign)\(formatNumber(roundedAbs, maxFractionDigits: 1)) oz"
+        case .ml:
+            let roundedAbs = abs(value).rounded()
+            guard roundedAbs > 0 else { return nil }
+            return "\(sign)\(formatNumber(roundedAbs, maxFractionDigits: 0)) mL"
+        }
+    }
+
+    /// Formats a signed per-day count delta such as `"+0.8/d"` or `"-1.2/d"`.
+    /// Returns `nil` when `abs(value) < 0.05`.
+    public static func formatSignedCountDelta(_ value: Double) -> String? {
+        guard value.isFinite, abs(value) >= 0.05 else { return nil }
+        let roundedAbs = (abs(value) * 10.0).rounded() / 10.0
+        guard roundedAbs > 0 else { return nil }
+        let sign = value > 0 ? "+" : "-"
+        return "\(sign)\(formatNumber(roundedAbs, maxFractionDigits: 1))/d"
+    }
+
+    /// Formats a whole-number percentage such as `"72%"`.
+    public static func formatPercent(_ value: Double) -> String {
+        let safe = value.isFinite ? value : 0
+        let rounded = Int(safe.rounded())
+        return "\(rounded)%"
+    }
+
     /// Formats an 8-character invite code as `"XXXX-XXXX"` or a legacy 6-digit invite code as `"XXX XXX"`.
     public static func formatInviteCode(_ code: String?) -> String {
         guard let code else { return "—" }
@@ -183,6 +233,26 @@ public enum FormattingHelpers: Sendable {
             return "\(monthDay.string(from: start)) – \(endDay)"
         }
         return "\(monthDay.string(from: start)) – \(monthDay.string(from: end))"
+    }
+
+    /// Formats a calendar month and year header (e.g. `"November 2026"`).
+    public static func formatMonthYear(_ date: Date, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = posixLocale
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "MMMM yyyy"
+        return formatter.string(from: date)
+    }
+
+    /// Formats a calendar year header (e.g. `"2026"`).
+    public static func formatYear(_ date: Date, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = posixLocale
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy"
+        return formatter.string(from: date)
     }
 
     /// Computes a calm age string from `YYYY-MM-DD` (e.g. `"8 months"`).

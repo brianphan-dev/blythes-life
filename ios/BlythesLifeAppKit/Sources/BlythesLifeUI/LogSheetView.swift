@@ -8,11 +8,18 @@ public struct LogSheetRequest: Identifiable, Equatable, Sendable {
     public let id: UUID
     public var kind: BLEventKind
     public var editingEvent: EventDTO?
+    public var initialDate: Date?
 
-    public init(id: UUID = UUID(), kind: BLEventKind, editingEvent: EventDTO? = nil) {
+    public init(
+        id: UUID = UUID(),
+        kind: BLEventKind,
+        editingEvent: EventDTO? = nil,
+        initialDate: Date? = nil
+    ) {
         self.id = id
         self.kind = kind
         self.editingEvent = editingEvent
+        self.initialDate = initialDate
     }
 }
 
@@ -202,27 +209,44 @@ public struct LogSheetView: View {
         self.onClose = onClose
 
         let now = store.now
+        let cal = store.profileCalendar
         let preferredUnit = store.preferredUnit
         let isMl = preferredUnit == .ml
+        let isExplicitPastDay = Self.isExplicitPastDay(request: request, store: store)
 
         // Default values for create mode
         var initAgo = 0
         var initUsesCustom = false
         var initExact = now
-        var initSleepStart = store.activeNapStart ?? now.addingTimeInterval(-3600)
+        var initSleepStart = (!isExplicitPastDay ? store.activeNapStart : nil) ?? now.addingTimeInterval(-3600)
         var initSleepEnd = now
         var initSleepType: SleepType = .nap
-        if request.kind == .sleep && request.editingEvent == nil {
+        var initPumpMode: PumpInputMode = (!isExplicitPastDay && store.activePump != nil && request.editingEvent == nil) ? .timer : .manual
+        var initNurseMode: NursingInputMode = isExplicitPastDay ? .manual : .timer
+
+        if isExplicitPastDay, let initialDate = request.initialDate {
+            let combinedTarget = Self.combiningDay(from: initialDate, timeFrom: now, calendar: cal)
+            let targetDate = min(combinedTarget, now)
+            initUsesCustom = true
+            initExact = targetDate
+            initNurseMode = .manual
+            initPumpMode = .manual
+            if request.kind == .sleep {
+                initSleepEnd = targetDate
+                initSleepStart = targetDate.addingTimeInterval(-3600)
+                initSleepType = store.classifySleep(start: initSleepStart, end: initSleepEnd)
+            }
+        } else if request.kind == .sleep && request.editingEvent == nil {
             if store.activeNapStart != nil {
                 initSleepType = store.isActiveSleepNight ? .night : .nap
             } else {
                 initSleepType = store.classifySleep(start: initSleepStart, end: initSleepEnd)
             }
         }
+
         var initAmount = request.kind == .pump ? "" : (isMl ? "95" : "3.25")
         var initUnit = preferredUnit
         var initSubstance: FeedingSubstance = .formula
-        let initPumpMode: PumpInputMode = (store.activePump != nil && request.editingEvent == nil) ? .timer : .manual
         var initPumpVolumeMode: PumpVolumeMode = .bySide
         var initPumpLeftAmount = ""
         var initPumpRightAmount = ""
@@ -233,14 +257,14 @@ public struct LogSheetView: View {
         var initPumpRightDuration = ""
         var initFocusedPumpDurationSide: BreastSide = .left
 
-        var initNurseMode: NursingInputMode = .timer
         var initNurseLeftMinutes = ""
         var initNurseRightMinutes = ""
         var initFocusedNursingSide: BreastSide = {
+            if isExplicitPastDay { return .left }
             switch store.lastNursingSideInfo?.side {
-            case .left: .right
-            case .right: .left
-            case .both, .none: .left
+            case .left: return .right
+            case .right: return .left
+            case .both, .none: return .left
             }
         }()
         var initNurseLastSide: BreastSide = initFocusedNursingSide
@@ -527,20 +551,80 @@ public struct LogSheetView: View {
         _noteText = State(initialValue: initNote)
     }
 
+    private static func isExplicitPastDay(request: LogSheetRequest, store: BlythesLifeStore) -> Bool {
+        guard request.editingEvent == nil, let initialDate = request.initialDate else {
+            return false
+        }
+        let cal = store.profileCalendar
+        return !cal.isDate(initialDate, inSameDayAs: store.now)
+            && cal.startOfDay(for: initialDate) < cal.startOfDay(for: store.now)
+    }
+
+    private static func combiningDay(
+        from dayDate: Date,
+        timeFrom timeDate: Date,
+        calendar: Calendar
+    ) -> Date {
+        let dayComps = calendar.dateComponents([.year, .month, .day], from: dayDate)
+        let timeComps = calendar.dateComponents([.hour, .minute], from: timeDate)
+        var combined = DateComponents()
+        combined.year = dayComps.year
+        combined.month = dayComps.month
+        combined.day = dayComps.day
+        combined.hour = timeComps.hour
+        combined.minute = timeComps.minute
+        combined.second = 0
+        return calendar.date(from: combined) ?? dayDate
+    }
+
+    private func combiningDay(from dayDate: Date, timeFrom timeDate: Date) -> Date {
+        Self.combiningDay(from: dayDate, timeFrom: timeDate, calendar: store.profileCalendar)
+    }
+
     private var isEditing: Bool {
         request.editingEvent != nil
     }
 
+    private var isExplicitPastDayRequest: Bool {
+        Self.isExplicitPastDay(request: request, store: store)
+    }
+
+    private var effectiveSelectedDayDate: Date {
+        if request.kind == .sleep {
+            return sleepEnd
+        }
+        return usesCustomTime ? exactTime : store.now
+    }
+
+    private var isSelectedDayToday: Bool {
+        store.profileCalendar.isDate(effectiveSelectedDayDate, inSameDayAs: store.now)
+    }
+
+    private var pastDayHeaderSubtitle: String {
+        let cal = store.profileCalendar
+        let dayDate = effectiveSelectedDayDate
+        let formatted = shortWeekdayMonthDay(dayDate)
+        if isEditing {
+            return "Editing · \(formatted)"
+        }
+        if let yesterday = cal.date(byAdding: .day, value: -1, to: store.now),
+           cal.isDate(dayDate, inSameDayAs: yesterday)
+        {
+            return "Yesterday · \(formatted)"
+        }
+        return "Past day · \(formatted)"
+    }
+
     private var isActiveNapStartMode: Bool {
-        request.kind == .sleep && !isEditing && store.activeNapStart != nil
+        request.kind == .sleep && !isEditing && !isExplicitPastDayRequest && store.activeNapStart != nil
     }
 
     private var isNursingTimerMode: Bool {
-        request.kind == .nursing && !isEditing && (store.activeNursing != nil || nursingMode == .timer)
+        request.kind == .nursing && !isEditing && !isExplicitPastDayRequest && (store.activeNursing != nil || nursingMode == .timer)
     }
 
     private var isPumpTimerMode: Bool {
-        request.kind == .pump && !isEditing && (store.activePump != nil || pumpMode == .timer)
+        request.kind == .pump && !isEditing && !isExplicitPastDayRequest && (store.activePump != nil || pumpMode == .timer)
     }
 
     private func resolvedCommitTimestamp() -> Date {
@@ -568,11 +652,11 @@ public struct LogSheetView: View {
         effectiveMedicineCategory == .topical
     }
 
-    private var resolvedSleepInterval: (start: Date, end: Date, durationMinutes: Double, startedYesterday: Bool) {
+    private var resolvedSleepInterval: (start: Date, end: Date, durationMinutes: Double, startedPreviousDay: Bool) {
         let cal = store.profileCalendar
         var start = sleepStart
         let end = sleepEnd
-        var startedYesterday = false
+        var startedPreviousDay = false
 
         if sleepType == .night {
             let startComps = cal.dateComponents([.hour, .minute], from: start)
@@ -582,15 +666,15 @@ public struct LogSheetView: View {
             if start >= end && startMin >= endMin {
                 if let shifted = cal.date(byAdding: .day, value: -1, to: start) {
                     start = shifted
-                    startedYesterday = true
+                    startedPreviousDay = true
                 }
             } else if !cal.isDate(start, inSameDayAs: end) && start < end {
-                startedYesterday = true
+                startedPreviousDay = true
             }
         }
 
         let minutes = end.timeIntervalSince(start) / 60.0
-        return (start, end, minutes, startedYesterday)
+        return (start, end, minutes, startedPreviousDay)
     }
 
     private var parsedNursingLeftMinutes: Double {
@@ -794,6 +878,27 @@ public struct LogSheetView: View {
                 BLEventIcon(kind: request.kind, size: .md)
             },
             content: {
+                if !isSelectedDayToday && !isActiveNapStartMode && !isNursingTimerMode && !isPumpTimerMode {
+                    HStack(spacing: BLSpacing.space2) {
+                        Image(systemName: BLSymbol.calendar)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.accentText)
+                        Text(pastDayHeaderSubtitle)
+                            .blTextRole(.caption)
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .padding(.horizontal, BLSpacing.space3)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: BLRadius.sm, style: .continuous)
+                            .fill(theme.bgSunken)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: BLRadius.sm, style: .continuous)
+                            .strokeBorder(theme.borderHairline, lineWidth: BLSpacing.borderWidth)
+                    )
+                }
+
                 formBody
 
                 if let label = timeRowLabel {
@@ -935,6 +1040,8 @@ public struct LogSheetView: View {
             }
 
             BLTimeField(label: "Fell asleep", date: $sleepStart)
+                .environment(\.timeZone, store.profileTimeZone)
+                .environment(\.calendar, store.profileCalendar)
             Text("The timer keeps running on every device.")
                 .blTextRole(.callout)
                 .foregroundStyle(theme.textSecondary)
@@ -945,6 +1052,36 @@ public struct LogSheetView: View {
                 set: { newType in
                     userSelectedSleepType = true
                     sleepType = newType
+                    let cal = store.profileCalendar
+                    if newType == .nap && !cal.isDate(sleepStart, inSameDayAs: sleepEnd) {
+                        sleepStart = combiningDay(from: sleepEnd, timeFrom: sleepStart)
+                    }
+                }
+            )
+            let sleepDateBinding = Binding<Date>(
+                get: { sleepEnd },
+                set: { newDay in
+                    let cal = store.profileCalendar
+                    let clampedDay = min(cal.startOfDay(for: newDay), cal.startOfDay(for: store.now))
+                    sleepEnd = combiningDay(from: clampedDay, timeFrom: sleepEnd)
+                    sleepStart = combiningDay(from: clampedDay, timeFrom: sleepStart)
+                }
+            )
+            let sleepStartTimeBinding = Binding<Date>(
+                get: { sleepStart },
+                set: { newTime in
+                    sleepStart = combiningDay(from: sleepEnd, timeFrom: newTime)
+                }
+            )
+            let sleepEndTimeBinding = Binding<Date>(
+                get: { sleepEnd },
+                set: { newTime in
+                    let cal = store.profileCalendar
+                    let updatedEnd = combiningDay(from: sleepEnd, timeFrom: newTime)
+                    sleepEnd = updatedEnd
+                    if !cal.isDate(sleepStart, inSameDayAs: updatedEnd) {
+                        sleepStart = combiningDay(from: updatedEnd, timeFrom: sleepStart)
+                    }
                 }
             )
 
@@ -957,16 +1094,42 @@ public struct LogSheetView: View {
                 option == .nap ? "Nap" : "Night sleep"
             }
 
+            HStack(alignment: .bottom, spacing: BLSpacing.space2) {
+                BLDateField(label: "Date", date: sleepDateBinding, maxDate: store.now)
+                    .environment(\.timeZone, store.profileTimeZone)
+                    .environment(\.calendar, store.profileCalendar)
+                    .layoutPriority(1)
+
+                if !isEditing && !isSelectedDayToday {
+                    BLChip("Today", isSelected: false) {
+                        let cal = store.profileCalendar
+                        let todayStart = cal.startOfDay(for: store.now)
+                        let shiftedEnd = combiningDay(from: todayStart, timeFrom: sleepEnd)
+                        if shiftedEnd <= store.now {
+                            sleepEnd = shiftedEnd
+                            sleepStart = combiningDay(from: todayStart, timeFrom: sleepStart)
+                        } else {
+                            sleepEnd = store.now
+                            sleepStart = store.now.addingTimeInterval(-3600)
+                        }
+                    }
+                }
+            }
+
             HStack(spacing: BLSpacing.space3) {
-                BLTimeField(label: "Start", date: $sleepStart)
+                BLTimeField(label: "Start", date: sleepStartTimeBinding)
+                    .environment(\.timeZone, store.profileTimeZone)
+                    .environment(\.calendar, store.profileCalendar)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                BLTimeField(label: "End", date: $sleepEnd)
+                BLTimeField(label: "End", date: sleepEndTimeBinding)
+                    .environment(\.timeZone, store.profileTimeZone)
+                    .environment(\.calendar, store.profileCalendar)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             Text(
                 interval.durationMinutes > 0
-                    ? "\(FormattingHelpers.formatDuration(minutes: interval.durationMinutes)) asleep\(interval.startedYesterday ? " · started yesterday" : "")"
+                    ? "\(FormattingHelpers.formatDuration(minutes: interval.durationMinutes)) asleep\(interval.startedPreviousDay ? sleepPreviousDaySuffix(for: interval.start) : "")"
                     : "Pick an end time after the start."
             )
             .blTextRole(.callout)
@@ -1042,11 +1205,11 @@ public struct LogSheetView: View {
                 }
             }
         } else {
-            let lastInfo = store.lastNursingSideInfo
+            let lastInfo = (!isEditing && !isExplicitPastDayRequest) ? store.lastNursingSideInfo : nil
             let focusedLabel = focusedNursingSide == .left ? "Left" : "Right"
 
             VStack(alignment: .leading, spacing: BLSpacing.space5) {
-                if !isEditing {
+                if !isEditing && !isExplicitPastDayRequest {
                     BLSegmentedControl(
                         options: NursingInputMode.allCases,
                         selection: $nursingMode,
@@ -1062,7 +1225,7 @@ public struct LogSheetView: View {
                             unit: "min",
                             isFocused: focusedNursingSide == .left,
                             accentColor: theme.event(.nursing).solid,
-                            showLastBadge: !isEditing && lastInfo?.side == .left
+                            showLastBadge: lastInfo?.side == .left
                         ) {
                             focusedNursingSide = .left
                         }
@@ -1073,7 +1236,7 @@ public struct LogSheetView: View {
                             unit: "min",
                             isFocused: focusedNursingSide == .right,
                             accentColor: theme.event(.nursing).solid,
-                            showLastBadge: !isEditing && lastInfo?.side == .right
+                            showLastBadge: lastInfo?.side == .right
                         ) {
                             focusedNursingSide = .right
                         }
@@ -1158,7 +1321,7 @@ public struct LogSheetView: View {
             }
         } else {
             VStack(alignment: .leading, spacing: BLSpacing.space5) {
-                if !isEditing {
+                if !isEditing && !isExplicitPastDayRequest {
                     BLSegmentedControl(
                         options: PumpInputMode.allCases,
                         selection: $pumpMode,
@@ -1689,7 +1852,9 @@ public struct LogSheetView: View {
 
     private var noteForm: some View {
         BLTextField(
-            placeholder: "Anything worth remembering about today",
+            placeholder: isSelectedDayToday
+                ? "Anything worth remembering about today"
+                : "Anything worth remembering",
             text: $noteText,
             isMultiline: true,
             minLines: 4
@@ -1745,31 +1910,64 @@ public struct LogSheetView: View {
     }
 
     private func timeFieldSection(label: String) -> some View {
+        let dateBinding = Binding<Date>(
+            get: { exactTime },
+            set: { newDay in
+                let combined = combiningDay(from: newDay, timeFrom: exactTime)
+                exactTime = min(combined, store.now)
+                usesCustomTime = true
+            }
+        )
         let timeBinding = Binding<Date>(
             get: { exactTime },
-            set: { newDate in
-                exactTime = newDate
+            set: { newTime in
+                let combined = combiningDay(from: exactTime, timeFrom: newTime)
+                exactTime = min(combined, store.now)
                 usesCustomTime = true
             }
         )
 
         return labeledField(label) {
-            if isEditing {
-                BLTimeField(date: timeBinding)
-            } else {
+            VStack(alignment: .leading, spacing: BLSpacing.space2) {
                 HStack(spacing: BLSpacing.space2) {
-                    BLTimeField(date: timeBinding)
+                    BLDateField(date: dateBinding, maxDate: store.now)
+                        .environment(\.timeZone, store.profileTimeZone)
+                        .environment(\.calendar, store.profileCalendar)
                         .layoutPriority(1)
 
-                    ForEach(Self.relativeAgoOptions, id: \.minutes) { option in
-                        BLChip(
-                            option.label,
-                            isSelected: !usesCustomTime && agoMinutes == option.minutes,
-                            isBlock: true
-                        ) {
-                            agoMinutes = option.minutes
-                            usesCustomTime = false
-                            exactTime = store.now.addingTimeInterval(-TimeInterval(option.minutes * 60))
+                    BLTimeField(date: timeBinding)
+                        .environment(\.timeZone, store.profileTimeZone)
+                        .environment(\.calendar, store.profileCalendar)
+                        .layoutPriority(1)
+                }
+
+                if !isEditing {
+                    if isSelectedDayToday {
+                        HStack(spacing: BLSpacing.space2) {
+                            ForEach(Self.relativeAgoOptions, id: \.minutes) { option in
+                                BLChip(
+                                    option.label,
+                                    isSelected: !usesCustomTime && agoMinutes == option.minutes,
+                                    isBlock: true
+                                ) {
+                                    agoMinutes = option.minutes
+                                    usesCustomTime = false
+                                    exactTime = store.now.addingTimeInterval(-TimeInterval(option.minutes * 60))
+                                }
+                            }
+                        }
+                    } else {
+                        HStack(spacing: BLSpacing.space2) {
+                            Text("Logging on \(shortWeekdayMonthDay(exactTime))")
+                                .blTextRole(.caption)
+                                .foregroundStyle(theme.textSecondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            BLChip("Today", isSelected: false) {
+                                agoMinutes = 0
+                                usesCustomTime = false
+                                exactTime = store.now
+                            }
                         }
                     }
                 }
@@ -2127,6 +2325,36 @@ public struct LogSheetView: View {
         case .some: "Some"
         case .most: "Most"
         }
+    }
+
+    private func sleepPreviousDaySuffix(for start: Date) -> String {
+        let cal = store.profileCalendar
+        if let yesterday = cal.date(byAdding: .day, value: -1, to: store.now),
+           cal.isDate(start, inSameDayAs: yesterday)
+        {
+            return " · started yesterday"
+        }
+        return " · started \(shortMonthDay(start))"
+    }
+
+    private func shortMonthDay(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = store.profileCalendar
+        formatter.timeZone = store.profileTimeZone
+        formatter.dateFormat = "MMM d"
+        return formatter.string(from: date)
+    }
+
+    private func shortWeekdayMonthDay(_ date: Date) -> String {
+        let cal = store.profileCalendar
+        let sameYear = cal.component(.year, from: date) == cal.component(.year, from: store.now)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = cal
+        formatter.timeZone = store.profileTimeZone
+        formatter.dateFormat = sameYear ? "EEE, MMM d" : "EEE, MMM d, yyyy"
+        return formatter.string(from: date)
     }
 }
 

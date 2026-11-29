@@ -506,3 +506,58 @@ public struct BLTimeField: View {
         }
     }
 }
+
+// MARK: - BLDateField
+
+/// Crisp `44pt` hairline-bordered calendar date picker matching the paper form aesthetic.
+public struct BLDateField: View {
+    @Environment(\.blTheme) private var theme
+
+    private let label: String?
+    @Binding private var date: Date
+    private let maxDate: Date?
+
+    public init(label: String? = nil, date: Binding<Date>, maxDate: Date? = nil) {
+        self.label = label
+        self._date = date
+        self.maxDate = maxDate
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let label, !label.isEmpty {
+                Text(label)
+                    .blMicroLabel()
+            }
+
+            let shape = RoundedRectangle(cornerRadius: BLRadius.md, style: .continuous)
+            HStack {
+                Group {
+                    if let maxDate {
+                        DatePicker(
+                            label ?? "Date",
+                            selection: $date,
+                            in: ...maxDate,
+                            displayedComponents: .date
+                        )
+                    } else {
+                        DatePicker(
+                            label ?? "Date",
+                            selection: $date,
+                            displayedComponents: .date
+                        )
+                    }
+                }
+                .labelsHidden()
+                .datePickerStyle(.compact)
+                .font(BLFont.ui(size: 16, weight: .medium, tabularNumerals: true))
+                .foregroundStyle(theme.textPrimary)
+                .tint(theme.accentText)
+            }
+            .padding(.horizontal, BLSpacing.space2)
+            .frame(minHeight: BLHitTarget.min)
+            .background(shape.fill(theme.bgSurface))
+            .overlay(shape.strokeBorder(theme.borderStrong, lineWidth: BLSpacing.borderWidth))
+        }
+    }
+}

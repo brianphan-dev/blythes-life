@@ -86,6 +86,7 @@ private final class MockBackendAPI: BackendAPIProviding, Sendable {
         var syncPushHandler: (@Sendable (SyncPushRequest, String) throws -> SyncPushResponse)?
         var asyncSyncPushHandler: (@Sendable (SyncPushRequest, String) async throws -> SyncPushResponse)?
         var syncPullHandler: (@Sendable (Date?, Int, String) throws -> SyncPullResponse)?
+        var asyncSyncPullHandler: (@Sendable (Date?, Int, String) async throws -> SyncPullResponse)?
         var syncStreamHandler: (@Sendable (String) -> AsyncThrowingStream<SyncStreamNotification, Error>)?
         var presignHandler: (@Sendable (PresignUploadRequest, String) throws -> PresignUploadResponse)?
         var extractHandler: (@Sendable (ExtractPaperScanRequest, String) throws -> PaperScanDTO)?
@@ -395,12 +396,18 @@ private final class MockBackendAPI: BackendAPIProviding, Sendable {
     }
 
     func syncPull(since: Date?, limit: Int, accessToken: String) async throws -> SyncPullResponse {
-        let handler = state.withLock { s -> (@Sendable (Date?, Int, String) throws -> SyncPullResponse)? in
+        let (syncHandler, asyncHandler) = state.withLock { s -> (
+            (@Sendable (Date?, Int, String) throws -> SyncPullResponse)?,
+            (@Sendable (Date?, Int, String) async throws -> SyncPullResponse)?
+        ) in
             s.recordedCalls.append("GET /v1/sync/pull")
-            return s.syncPullHandler
+            return (s.syncPullHandler, s.asyncSyncPullHandler)
         }
-        if let handler {
-            return try handler(since, limit, accessToken)
+        if let asyncHandler {
+            return try await asyncHandler(since, limit, accessToken)
+        }
+        if let syncHandler {
+            return try syncHandler(since, limit, accessToken)
         }
         return SyncPullResponse(
             events: [],
@@ -4854,7 +4861,8 @@ struct LiveBackendIntegrationTests {
         #expect(Set(allPushedEvents.map { BlythesLifeJSONCoding.formatISO8601($0.updatedAt) }).count == allPushedEvents.count)
         #expect(isoTimestamps.count == 650)
         #expect(store.outboxCount == 0)
-        #expect(store.serverWatermark == baseTime.addingTimeInterval(30))
+        // Push must NEVER leapfrog the pull cursor (`serverWatermark`), while syncStatus reflects the push timestamp.
+        #expect(store.serverWatermark == nil)
         if case .synced(let watermark) = store.syncStatus {
             #expect(watermark == baseTime.addingTimeInterval(30))
         } else {
@@ -4983,7 +4991,8 @@ struct LiveBackendIntegrationTests {
         #expect(store.outbox.allSatisfy { $0.retryCount == 1 })
         #expect(store.syncStatus == .offline(pendingCount: 350))
         #expect(store.lastSyncError != nil)
-        #expect(store.serverWatermark == baseTime.addingTimeInterval(10))
+        // Push never advances the pull cursor (`serverWatermark`).
+        #expect(store.serverWatermark == nil)
 
         // Pass 2 (reconnect): pushes remaining 300 + 50 without re-pushing chunk 1's 300 events.
         await store.flushOutbox()
@@ -5301,49 +5310,47 @@ struct LiveBackendIntegrationTests {
 
         let store = BlythesLifeStore.makeDemo(referenceDate: t0, apiClient: mockAPI, accessToken: "token-skew")
 
-        // Step 1 (t0): Start Left nursing -> server stores updatedAt = t0 + 10s
+        // Step 1 (t0): Start Left nursing -> server stores updatedAt = t0 + 10s; push tracks lastPushWatermark without leapfrogging pull cursor.
         store.tapNursingSide(.left)
         await store.flushOutbox()
         let eventId = try #require(store.activeNursing?.eventId)
-        #expect(store.serverWatermark == t0.addingTimeInterval(10))
+        #expect(store.serverWatermark == nil)
 
         // Step 2 (t0 + 600s): Pause Left (left = 600s) -> server clock is t0 + 610s (+10s ahead)
         let t10 = t0.addingTimeInterval(600)
         store.tick(now: t10)
         serverState.withLock { $0.serverNow = t10.addingTimeInterval(10) }
         store.tapNursingSide(.left)
-        let watermarkBeforePauseLeft = try #require(store.serverWatermark)
         let pausedLeftEvent = try #require(store.events.first(where: { $0.id == eventId }))
-        #expect(pausedLeftEvent.updatedAt > watermarkBeforePauseLeft)
+        #expect(pausedLeftEvent.updatedAt > t0.addingTimeInterval(10))
         await store.flushOutbox()
-        #expect(store.serverWatermark == t10.addingTimeInterval(10))
+        #expect(store.serverWatermark == nil)
 
-        // Step 3 (t10 + 2s, BEFORE server's t10 + 10s!): Start Right nursing
+        // Step 3 (t10 + 2s, BEFORE server's t10 + 10s!): Start Right nursing -> must still exceed lastPushWatermark!
         let tStartRight = t10.addingTimeInterval(2)
         store.tick(now: tStartRight)
         serverState.withLock { $0.serverNow = tStartRight.addingTimeInterval(10) } // t10 + 12s
-        let watermarkBeforeStartRight = try #require(store.serverWatermark)
         store.tapNursingSide(.right)
         let startedRightEvent = try #require(store.events.first(where: { $0.id == eventId }))
-        #expect(startedRightEvent.updatedAt > watermarkBeforeStartRight)
+        #expect(startedRightEvent.updatedAt > t10.addingTimeInterval(10))
         await store.flushOutbox()
-        #expect(store.serverWatermark == tStartRight.addingTimeInterval(10))
+        #expect(store.serverWatermark == nil)
 
-        // Step 4 (t10 + 5s, BEFORE server's t10 + 12s!): Pause Right nursing (right = 3s)
+        // Step 4 (t10 + 5s, BEFORE server's t10 + 12s!): Pause Right nursing (right = 3s) -> must still exceed lastPushWatermark!
         let tPauseRight = t10.addingTimeInterval(5)
         store.tick(now: tPauseRight)
         serverState.withLock { $0.serverNow = tPauseRight.addingTimeInterval(10) } // t10 + 15s
-        let watermarkBeforePauseRight = try #require(store.serverWatermark)
         store.tapNursingSide(.right)
         let pausedRightEvent = try #require(store.events.first(where: { $0.id == eventId }))
-        #expect(pausedRightEvent.updatedAt > watermarkBeforePauseRight)
+        #expect(pausedRightEvent.updatedAt > tStartRight.addingTimeInterval(10))
         await store.flushOutbox()
-        #expect(store.serverWatermark == tPauseRight.addingTimeInterval(10))
+        #expect(store.serverWatermark == nil)
 
-        // Zero LWW silent drops on Postgres, and pullFromServer() preserves BOTH Left (600s) and Right (3s)!
+        // Zero LWW silent drops on Postgres, and pullFromServer() advances serverWatermark and preserves BOTH Left (600s) and Right (3s)!
         #expect(serverState.withLock { $0.rejectedLWWCount } == 0)
         store.tick(now: t10.addingTimeInterval(6))
         await store.pullFromServer()
+        #expect(store.serverWatermark == tPauseRight.addingTimeInterval(10))
 
         let finalSession = try #require(store.activeNursing)
         #expect(finalSession.eventId == eventId)
@@ -5723,36 +5730,693 @@ struct LiveBackendIntegrationTests {
         #expect(preservedPump.elapsedSeconds(asOf: t12) == (720, 720, 720))
         #expect(preservedPump.elapsedSeconds(asOf: t12.addingTimeInterval(180)) == (720, 900, 900))
 
-        // 4. Connectivity returns with server clock +15s ahead -> flush Pause Left succeeds with updatedAt > serverWatermark!
+        // 4. Connectivity returns with server clock +15s ahead -> flush Pause Left succeeds with updatedAt > serverWatermark,
+        //    without leapfrogging pull cursor (`serverWatermark` remains at Step 3's pull cursor t12 + 10s)!
         serverState.withLock { db in
             db.pushBlocked = false
             db.serverNow = t12.addingTimeInterval(15)
         }
         await store.flushOutbox()
         #expect(store.outboxCount == 0)
-        #expect(store.serverWatermark == t12.addingTimeInterval(15))
+        #expect(store.serverWatermark == t12.addingTimeInterval(10))
 
-        // 5. At t12 + 5s (still BEFORE server's t12 + 15s!): Pause Right -> updatedAt must exceed serverWatermark!
+        // 5. At t12 + 5s (still BEFORE server's t12 + 15s!): Pause Right -> updatedAt must exceed lastPushWatermark (t12 + 15s)!
         let tPauseRight = t12.addingTimeInterval(5)
         store.tick(now: tPauseRight)
-        let watermarkBeforePauseRight = try #require(store.serverWatermark)
         serverState.withLock { db in
             db.serverNow = tPauseRight.addingTimeInterval(15) // t12 + 20s
         }
         store.tapPumpSide(.right)
         let updatedPumpEvent = try #require(store.events.first(where: { $0.id == pumpEventId }))
-        #expect(updatedPumpEvent.updatedAt > watermarkBeforePauseRight)
+        #expect(updatedPumpEvent.updatedAt > t12.addingTimeInterval(15))
 
         await store.flushOutbox()
         #expect(serverState.withLock { $0.rejectedLWWCount } == 0)
 
-        // 6. Final pullFromServer() keeps Left=720s, Right=725s, Session=725s completely intact!
+        // 6. Final pullFromServer() advances serverWatermark and keeps Left=720s, Right=725s, Session=725s completely intact!
         store.tick(now: t12.addingTimeInterval(30))
         await store.pullFromServer()
+        #expect(store.serverWatermark == tPauseRight.addingTimeInterval(15))
 
         let finalPump = try #require(store.activePump)
         #expect(finalPump.isRunning == false)
         #expect(finalPump.elapsedSeconds(asOf: t12.addingTimeInterval(30)) == (720, 725, 725))
+    }
+
+    @Test("Overnight double-wake-up race regression: resumeLiveSession + immediate toggleNapSyncSafe preserves E1 and closes E2 in one tap")
+    @MainActor
+    func overnightDoubleWakeUpRaceRegression() async throws {
+        let e1Start = makeDate(day: 24, hour: 19, minute: 48) // 7:48 PM
+        let e1End = makeDate(day: 25, hour: 0, minute: 50)    // 12:50 AM
+        let e2Start = makeDate(day: 25, hour: 1, minute: 21)  // 1:21 AM
+        let brianTapAt = makeDate(day: 25, hour: 7, minute: 8) // 7:08 AM
+
+        var state = SampleSeedData.makeDemoState(referenceDate: brianTapAt)
+        state.events = []
+        state.outbox = []
+        state.serverWatermark = e1Start
+
+        let profileId = state.profile.id
+        let household = state.household
+        let profile = state.profile
+        let brianId = state.currentUserId
+        let brittanyId = UUID()
+        let e1Id = UUID()
+        let e2Id = UUID()
+
+        let cachedE1 = EventDTO(
+            id: e1Id,
+            profileId: profileId,
+            eventType: .sleep,
+            startedAt: e1Start,
+            endedAt: nil,
+            timezone: profile.defaultTimezone,
+            metadata: .sleep(SleepMetadata(sleepType: .night)),
+            createdBy: brianId,
+            updatedBy: brianId,
+            createdAt: e1Start,
+            updatedAt: e1Start
+        )
+        state.events = [cachedE1]
+        state.activeNapStart = e1Start
+
+        let serverE1 = EventDTO(
+            id: e1Id,
+            profileId: profileId,
+            eventType: .sleep,
+            startedAt: e1Start,
+            endedAt: e1End,
+            timezone: profile.defaultTimezone,
+            metadata: .sleep(SleepMetadata(sleepType: .night)),
+            createdBy: brianId,
+            updatedBy: brittanyId,
+            createdAt: e1Start,
+            updatedAt: e1End
+        )
+        let serverE2 = EventDTO(
+            id: e2Id,
+            profileId: profileId,
+            eventType: .sleep,
+            startedAt: e2Start,
+            endedAt: nil,
+            timezone: profile.defaultTimezone,
+            metadata: .sleep(SleepMetadata(sleepType: .night)),
+            createdBy: brittanyId,
+            updatedBy: brittanyId,
+            createdAt: e2Start,
+            updatedAt: e2Start
+        )
+
+        let pushedEventIds = OSAllocatedUnfairLock<[UUID]>(initialState: [])
+        let mockAPI = MockBackendAPI()
+        mockAPI.state.withLock { s in
+            s.meHandler = { _ in
+                AuthMeResponse(
+                    user: UserDTO(id: brianId, displayName: "Brian", primaryEmail: "brian@icloud.com"),
+                    households: [household]
+                )
+            }
+            s.listProfilesHandler = { _ in [profile] }
+            s.asyncSyncPullHandler = { since, _, _ in
+                // Simulate 150ms mobile network latency on overnight wake-up pull
+                try await Task.sleep(nanoseconds: 150_000_000)
+                let returningEvents: [EventDTO]
+                if let since, since >= e2Start {
+                    returningEvents = []
+                } else {
+                    returningEvents = [serverE1, serverE2]
+                }
+                return SyncPullResponse(
+                    events: returningEvents,
+                    profiles: [],
+                    serverWatermark: e2Start,
+                    hasMore: false
+                )
+            }
+            s.syncPushHandler = { req, _ in
+                pushedEventIds.withLock { $0.append(contentsOf: req.events.map(\.id)) }
+                return SyncPushResponse(
+                    acceptedEventIds: req.events.map(\.id),
+                    acceptedProfileIds: (req.profiles ?? []).map(\.id),
+                    rejected: [],
+                    serverWatermark: brianTapAt
+                )
+            }
+            s.syncStreamHandler = { _ in
+                AsyncThrowingStream { continuation in
+                    continuation.finish()
+                }
+            }
+        }
+
+        let store = BlythesLifeStore(
+            storage: InMemoryLocalStateStorage(initialState: state),
+            apiClient: mockAPI,
+            tokenStore: InMemoryAuthTokenStorage(),
+            accessToken: "token-overnight",
+            seedReferenceDate: brianTapAt,
+            initialNow: brianTapAt
+        )
+        defer { store.stopRealtimeSync() }
+
+        #expect(store.activeNapStart == e1Start)
+        #expect(store.activeNapEventId == e1Id)
+
+        // Start foreground resumeLiveSession() and immediately tap Wake up at 7:08 AM while pull is in flight!
+        let resumeTask = Task {
+            await store.resumeLiveSession()
+        }
+        await Task.yield()
+        let closedEvent = await store.toggleNapSyncSafe()
+        await resumeTask.value
+        await store.flushOutbox()
+
+        // 1. Single tap closed E2 as 1:21 AM – 7:08 AM
+        let closed = try #require(closedEvent)
+        #expect(closed.id == e2Id)
+        #expect(closed.startedAt == e2Start)
+        #expect(closed.endedAt == brianTapAt)
+
+        // 2. E1 preserved intact as 7:48 PM – 12:50 AM (NEVER overwritten to 7:08 AM!)
+        let storedE1 = try #require(store.events.first(where: { $0.id == e1Id }))
+        #expect(storedE1.startedAt == e1Start)
+        #expect(storedE1.endedAt == e1End)
+
+        let storedE2 = try #require(store.events.first(where: { $0.id == e2Id }))
+        #expect(storedE2.startedAt == e2Start)
+        #expect(storedE2.endedAt == brianTapAt)
+
+        // 3. Active sleep state is completely cleared with zero open sleeps left
+        #expect(store.activeNapStart == nil)
+        #expect(store.activeNapEventId == nil)
+        #expect(store.isSyncingLiveNapAction == false)
+        #expect(store.events.filter { $0.eventType == .sleep && $0.endedAt == nil && $0.deletedAt == nil }.isEmpty)
+
+        // 4. Only E2 was pushed — E1 was NEVER overwritten on server
+        let pushed = pushedEventIds.withLock { $0 }
+        #expect(pushed.contains(e2Id))
+        #expect(!pushed.contains(e1Id))
+
+        // 5. Fast-path resumeLiveSession pulled events BEFORE fetchMe / listProfiles
+        let calls = mockAPI.state.withLock { $0.recordedCalls }
+        let pullIdx = try #require(calls.firstIndex(of: "GET /v1/sync/pull"))
+        let meIdx = try #require(calls.firstIndex(of: "GET /v1/auth/me"))
+        #expect(pullIdx < meIdx)
+    }
+
+    @Test("Simultaneous wake-up / simultaneous start guards and single-open-sleep invariant")
+    @MainActor
+    func simultaneousParentNapActionsAndSingleOpenSleepInvariant() async throws {
+        let e1Start = makeDate(day: 24, hour: 19, minute: 48) // 7:48 PM
+        let e1PartnerWake = makeDate(day: 25, hour: 7, minute: 5) // 7:05 AM
+        let brianTapAt = makeDate(day: 25, hour: 7, minute: 8) // 7:08 AM
+
+        // Part A: Both parents tap Wake up -> partner already ended E1 at 7:05 AM with no active sleep.
+        var wakeState = SampleSeedData.makeDemoState(referenceDate: brianTapAt)
+        wakeState.events = []
+        wakeState.outbox = []
+        wakeState.serverWatermark = e1Start
+
+        let profileId = wakeState.profile.id
+        let brianId = wakeState.currentUserId
+        let brittanyId = UUID()
+        let e1Id = UUID()
+
+        let cachedE1 = EventDTO(
+            id: e1Id,
+            profileId: profileId,
+            eventType: .sleep,
+            startedAt: e1Start,
+            endedAt: nil,
+            timezone: wakeState.profile.defaultTimezone,
+            metadata: .sleep(SleepMetadata(sleepType: .night)),
+            createdBy: brianId,
+            updatedBy: brianId,
+            createdAt: e1Start,
+            updatedAt: e1Start
+        )
+        wakeState.events = [cachedE1]
+        wakeState.activeNapStart = e1Start
+
+        let partnerClosedE1 = EventDTO(
+            id: e1Id,
+            profileId: profileId,
+            eventType: .sleep,
+            startedAt: e1Start,
+            endedAt: e1PartnerWake,
+            timezone: wakeState.profile.defaultTimezone,
+            metadata: .sleep(SleepMetadata(sleepType: .night)),
+            createdBy: brianId,
+            updatedBy: brittanyId,
+            createdAt: e1Start,
+            updatedAt: e1PartnerWake
+        )
+
+        let wakeAPI = MockBackendAPI()
+        wakeAPI.state.withLock { s in
+            s.syncPullHandler = { _, _, _ in
+                SyncPullResponse(
+                    events: [partnerClosedE1],
+                    profiles: [],
+                    serverWatermark: e1PartnerWake,
+                    hasMore: false
+                )
+            }
+        }
+
+        let wakeStore = BlythesLifeStore(
+            storage: InMemoryLocalStateStorage(initialState: wakeState),
+            apiClient: wakeAPI,
+            tokenStore: InMemoryAuthTokenStorage(),
+            accessToken: "token-sim-wake",
+            seedReferenceDate: brianTapAt,
+            initialNow: brianTapAt
+        )
+        wakeStore.markAppDidEnterBackground()
+
+        let wakeResult = await wakeStore.toggleNapSyncSafe()
+        #expect(wakeResult == nil)
+        #expect(wakeStore.activeNapStart == nil)
+        #expect(wakeStore.activeNapEventId == nil)
+        #expect(wakeStore.events.count == 1)
+        #expect(wakeStore.events[0].endedAt == e1PartnerWake)
+        #expect(wakeStore.toast?.message == "Already marked awake")
+        #expect(wakeStore.toast?.canUndo == false)
+
+        // Part B: Both parents tap Start sleep -> partner already started E2 at 1:21 AM.
+        let e2Start = makeDate(day: 25, hour: 13, minute: 21)
+        let tapStartAt = makeDate(day: 25, hour: 13, minute: 22)
+        let e2Id = UUID()
+        var startState = SampleSeedData.makeDemoState(referenceDate: tapStartAt)
+        startState.events = []
+        startState.outbox = []
+        startState.activeNapStart = nil
+        startState.serverWatermark = makeDate(day: 25, hour: 12, minute: 0)
+
+        let partnerOpenE2 = EventDTO(
+            id: e2Id,
+            profileId: startState.profile.id,
+            eventType: .sleep,
+            startedAt: e2Start,
+            endedAt: nil,
+            timezone: startState.profile.defaultTimezone,
+            metadata: .sleep(SleepMetadata(sleepType: .nap)),
+            createdBy: brittanyId,
+            updatedBy: brittanyId,
+            createdAt: e2Start,
+            updatedAt: e2Start
+        )
+        let startAPI = MockBackendAPI()
+        startAPI.state.withLock { s in
+            s.syncPullHandler = { _, _, _ in
+                SyncPullResponse(
+                    events: [partnerOpenE2],
+                    profiles: [],
+                    serverWatermark: e2Start,
+                    hasMore: false
+                )
+            }
+        }
+
+        let startStore = BlythesLifeStore(
+            storage: InMemoryLocalStateStorage(initialState: startState),
+            apiClient: startAPI,
+            tokenStore: InMemoryAuthTokenStorage(),
+            accessToken: "token-sim-start",
+            seedReferenceDate: tapStartAt,
+            initialNow: tapStartAt
+        )
+        startStore.markAppDidEnterBackground()
+
+        let startResult = await startStore.toggleNapSyncSafe()
+        #expect(startResult == nil)
+        #expect(startStore.activeNapStart == e2Start)
+        #expect(startStore.activeNapEventId == e2Id)
+        #expect(startStore.events.filter { $0.eventType == .sleep && $0.endedAt == nil }.count == 1)
+        #expect(startStore.toast?.message == "Sleep already running")
+        #expect(startStore.toast?.canUndo == false)
+
+        // Part C: Single-open-sleep invariant closes any stray older open sleep events on wake-up.
+        let strayOlderId = UUID()
+        let strayOlder = EventDTO(
+            id: strayOlderId,
+            profileId: startStore.profile.id,
+            eventType: .sleep,
+            startedAt: makeDate(day: 25, hour: 10, minute: 0),
+            endedAt: nil,
+            timezone: startStore.profile.defaultTimezone,
+            metadata: .sleep(SleepMetadata(sleepType: .nap)),
+            createdBy: brittanyId,
+            updatedBy: brittanyId,
+            createdAt: makeDate(day: 25, hour: 10, minute: 0),
+            updatedAt: makeDate(day: 25, hour: 10, minute: 0)
+        )
+        startStore.events.append(strayOlder)
+        startStore.tick(now: makeDate(day: 25, hour: 14, minute: 0))
+        let completedLatest = startStore.toggleNap()
+        #expect(completedLatest?.id == e2Id)
+        #expect(startStore.activeNapStart == nil)
+        #expect(startStore.activeNapEventId == nil)
+        #expect(startStore.events.filter { $0.eventType == .sleep && $0.endedAt == nil && $0.deletedAt == nil }.isEmpty)
+        let closedStray = try #require(startStore.events.first(where: { $0.id == strayOlderId }))
+        #expect(closedStray.endedAt == e2Start)
+    }
+
+    @Test("serverWatermark never leapfrogs on syncPush so unpulled partner events are never skipped")
+    @MainActor
+    func serverWatermarkNeverLeapfrogsOnPush() async throws {
+        let t0 = makeDate(day: 25, hour: 12, minute: 0)
+        let tPartner = t0.addingTimeInterval(30) // T + 30s
+        let tPushWatermark = t0.addingTimeInterval(60) // T + 60s
+
+        var state = SampleSeedData.makeDemoState(referenceDate: t0.addingTimeInterval(45))
+        state.events = []
+        state.outbox = []
+        state.serverWatermark = t0
+
+        let partnerId = UUID()
+        let partnerEvent = EventDTO(
+            id: UUID(),
+            profileId: state.profile.id,
+            eventType: .diaper,
+            startedAt: tPartner,
+            timezone: state.profile.defaultTimezone,
+            metadata: .diaper(DiaperMetadata(peeSize: .medium)),
+            createdBy: partnerId,
+            updatedBy: partnerId,
+            createdAt: tPartner,
+            updatedAt: tPartner
+        )
+
+        let observedPullCursors = OSAllocatedUnfairLock<[Date?]>(initialState: [])
+        let mockAPI = MockBackendAPI()
+        mockAPI.state.withLock { s in
+            s.syncPushHandler = { req, _ in
+                SyncPushResponse(
+                    acceptedEventIds: req.events.map(\.id),
+                    acceptedProfileIds: (req.profiles ?? []).map(\.id),
+                    rejected: [],
+                    serverWatermark: tPushWatermark
+                )
+            }
+            s.syncPullHandler = { since, _, _ in
+                observedPullCursors.withLock { $0.append(since) }
+                let matching: [EventDTO]
+                if let since, partnerEvent.updatedAt <= since {
+                    matching = []
+                } else {
+                    matching = [partnerEvent]
+                }
+                return SyncPullResponse(
+                    events: matching,
+                    profiles: [],
+                    serverWatermark: tPushWatermark,
+                    hasMore: false
+                )
+            }
+        }
+
+        let store = BlythesLifeStore(
+            storage: InMemoryLocalStateStorage(initialState: state),
+            apiClient: mockAPI,
+            tokenStore: InMemoryAuthTokenStorage(),
+            accessToken: "token-no-leapfrog",
+            seedReferenceDate: t0.addingTimeInterval(45),
+            initialNow: t0.addingTimeInterval(45)
+        )
+
+        _ = store.logNote(startedAt: t0.addingTimeInterval(45), text: "Local note before pull")
+        await store.flushOutbox()
+
+        // Push returned T + 60s, but pull cursor (`serverWatermark`) MUST remain at T!
+        #expect(store.outboxCount == 0)
+        #expect(store.serverWatermark == t0)
+
+        // Now pullFromServer() sends since == T and cleanly receives partner's T + 30s event!
+        await store.pullFromServer()
+        #expect(observedPullCursors.withLock { $0 } == [t0])
+        #expect(store.events.contains(where: { $0.id == partnerEvent.id }))
+        #expect(store.serverWatermark == tPushWatermark)
+    }
+
+    @Test("Server stale_conflict rejection removes item from outbox and triggers pull to adopt winning server event")
+    @MainActor
+    func serverStaleConflictRejectionDropsOutboxAndPullsWinner() async throws {
+        let tStart = makeDate(day: 24, hour: 19, minute: 48)
+        let tWinner = makeDate(day: 25, hour: 0, minute: 50)
+        let tLocalEdit = makeDate(day: 25, hour: 0, minute: 40)
+
+        var state = SampleSeedData.makeDemoState(referenceDate: tLocalEdit)
+        state.events = []
+        state.outbox = []
+        state.serverWatermark = tStart
+
+        let profileId = state.profile.id
+        let brianId = state.currentUserId
+        let brittanyId = UUID()
+        let sleepId = UUID()
+
+        let localOpen = EventDTO(
+            id: sleepId,
+            profileId: profileId,
+            eventType: .sleep,
+            startedAt: tStart,
+            endedAt: nil,
+            timezone: state.profile.defaultTimezone,
+            metadata: .sleep(SleepMetadata(sleepType: .night)),
+            createdBy: brianId,
+            updatedBy: brianId,
+            createdAt: tStart,
+            updatedAt: tStart
+        )
+        state.events = [localOpen]
+        state.activeNapStart = tStart
+
+        let serverWinner = EventDTO(
+            id: sleepId,
+            profileId: profileId,
+            eventType: .sleep,
+            startedAt: tStart,
+            endedAt: tWinner,
+            timezone: state.profile.defaultTimezone,
+            notes: "Brittany closed overnight",
+            metadata: .sleep(SleepMetadata(sleepType: .night)),
+            createdBy: brianId,
+            updatedBy: brittanyId,
+            createdAt: tStart,
+            updatedAt: tWinner
+        )
+
+        let pullCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let mockAPI = MockBackendAPI()
+        mockAPI.state.withLock { s in
+            s.syncPushHandler = { req, _ in
+                SyncPushResponse(
+                    acceptedEventIds: [],
+                    acceptedProfileIds: [],
+                    rejected: req.events.map { SyncRejectedItem(id: $0.id, reason: "stale_conflict") },
+                    serverWatermark: tWinner.addingTimeInterval(60)
+                )
+            }
+            s.syncPullHandler = { _, _, _ in
+                pullCount.withLock { $0 += 1 }
+                return SyncPullResponse(
+                    events: [serverWinner],
+                    profiles: [],
+                    serverWatermark: tWinner,
+                    hasMore: false
+                )
+            }
+        }
+
+        let store = BlythesLifeStore(
+            storage: InMemoryLocalStateStorage(initialState: state),
+            apiClient: mockAPI,
+            tokenStore: InMemoryAuthTokenStorage(),
+            accessToken: "token-conflict",
+            seedReferenceDate: tLocalEdit,
+            initialNow: tLocalEdit
+        )
+
+        // Local stale edit gets rejected by server with `stale_conflict`
+        store.updateActiveNapStart(tStart.addingTimeInterval(-60))
+        await store.flushOutbox()
+
+        // Rejected item must be removed from outbox immediately (not stuck forever!)
+        #expect(store.outboxCount == 0)
+
+        // Wait briefly for the triggered background conflict pull to complete and adopt winning server state
+        for _ in 0 ..< 50 where pullCount.withLock({ $0 }) == 0 || store.activeNapStart != nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(pullCount.withLock { $0 } >= 1)
+        let adopted = try #require(store.events.first(where: { $0.id == sleepId }))
+        #expect(adopted.endedAt == tWinner)
+        #expect(adopted.notes == "Brittany closed overnight")
+        #expect(store.activeNapStart == nil)
+        #expect(store.activeNapEventId == nil)
+    }
+
+    @Test("Proactive crash guards handle non-finite CSV durations, FormattingHelpers NaN/Inf, duplicate JSON UUIDs, and manual logger bounds")
+    @MainActor
+    func proactiveCrashGuardsAcrossImporterFormatterImportAndLoggers() throws {
+        // 1. Huckleberry CSV with NaN/Inf/negative/absurd durations and weights never crashes
+        let hostileCSV = """
+        Type,Start,End,Duration,Start Condition,Start Location,End Condition,End Location,Notes
+        Feed,2026-11-25 08:00,2026-11-25 08:15,inf,NAN L,inf R,Breast,,Corrupt nursing row
+        Feed,2026-11-25 09:00,,1e308,-5 L,9999999999 R,,,Huge side duration
+        Tummy Time,2026-11-25 10:00,2026-11-25 10:15,inf,,,,,Inf tummy duration
+        Tummy Time,2026-11-25 10:30,2026-11-25 10:40,999999,,,,,Huge tummy duration
+        Growth,2026-11-25 11:00,,,999999999 lbs.oz,100 ft.in,45 cm,,Absurd weight
+        Growth,2026-11-25 11:05,,,nan lbs.oz,inf ft.in,,,NaN weight
+        Sleep,2026-11-25 12:00,,inf:00,,,,,Inf colon duration
+        Sleep,2026-11-25 12:30,,-10,,,,,Negative duration
+        """
+        let parsed = HuckleberryCSVImporter.parse(
+            csvString: hostileCSV,
+            profileId: SampleSeedData.profileId,
+            userId: SampleSeedData.ownerUserId,
+            timezone: SampleSeedData.defaultTimeZoneIdentifier
+        )
+        #expect(parsed.count == 8)
+        let firstFeed = try #require(parsed.first)
+        if case .feeding(let meta) = firstFeed.metadata {
+            #expect(meta.leftDurationSeconds == nil)
+            #expect(meta.rightDurationSeconds == nil)
+        } else {
+            Issue.record("Expected feeding event")
+        }
+
+        // 2. FormattingHelpers handles NaN, ±Inf, and absurd finite Doubles without trapping
+        #expect(FormattingHelpers.formatDuration(minutes: .nan) == "0m")
+        #expect(FormattingHelpers.formatDuration(minutes: .infinity) == "0m")
+        #expect(FormattingHelpers.formatDuration(minutes: -.infinity) == "0m")
+        #expect(!FormattingHelpers.formatDuration(minutes: 1e20).isEmpty)
+        #expect(FormattingHelpers.formatSignedDurationDelta(minutes: .nan) == nil)
+        #expect(FormattingHelpers.formatSignedDurationDelta(minutes: .infinity) == nil)
+        #expect(FormattingHelpers.formatSignedDurationDelta(minutes: 1e20) != nil)
+        #expect(FormattingHelpers.formatPercent(.nan) == "0%")
+        #expect(FormattingHelpers.formatPercent(.infinity) == "0%")
+        #expect(FormattingHelpers.formatPercent(1e20) == "1000000%")
+
+        let badNursingEvent = EventDTO(
+            id: UUID(),
+            profileId: SampleSeedData.profileId,
+            eventType: .feeding,
+            startedAt: makeDate(hour: 9, minute: 0),
+            timezone: SampleSeedData.defaultTimeZoneIdentifier,
+            metadata: .feeding(
+                FeedingMetadata(
+                    method: .breast,
+                    substance: .breastMilk,
+                    side: .left,
+                    durationMinutes: .infinity
+                )
+            ),
+            createdBy: SampleSeedData.ownerUserId,
+            updatedBy: SampleSeedData.ownerUserId
+        )
+        #expect(!FormattingHelpers.eventDetail(badNursingEvent).isEmpty)
+
+        let badPumpEvent = EventDTO(
+            id: UUID(),
+            profileId: SampleSeedData.profileId,
+            eventType: .pump,
+            startedAt: makeDate(hour: 10, minute: 0),
+            timezone: SampleSeedData.defaultTimeZoneIdentifier,
+            metadata: .pump(
+                PumpMetadata(
+                    amountMl: .nan,
+                    displayUnit: .oz,
+                    side: .both,
+                    durationMinutes: .infinity
+                )
+            ),
+            createdBy: SampleSeedData.ownerUserId,
+            updatedBy: SampleSeedData.ownerUserId
+        )
+        #expect(!FormattingHelpers.eventDetail(badPumpEvent).isEmpty)
+
+        // 3. Duplicate UUIDs in lossless JSON backup are deduped during importLosslessJSONData
+        let store = BlythesLifeStore.makeDemo()
+        let dupId = UUID()
+        let dupEvent1 = EventDTO(
+            id: dupId,
+            profileId: store.profile.id,
+            eventType: .note,
+            startedAt: makeDate(hour: 11, minute: 0),
+            timezone: store.profile.defaultTimezone,
+            notes: "First copy",
+            metadata: .note(NoteMetadata()),
+            createdBy: store.currentUserId,
+            updatedBy: store.currentUserId
+        )
+        let dupEvent2 = EventDTO(
+            id: dupId,
+            profileId: store.profile.id,
+            eventType: .note,
+            startedAt: makeDate(hour: 11, minute: 5),
+            timezone: store.profile.defaultTimezone,
+            notes: "Duplicate UUID copy",
+            metadata: .note(NoteMetadata()),
+            createdBy: store.currentUserId,
+            updatedBy: store.currentUserId
+        )
+        let backupData = try DataPortabilityService.exportLosslessJSON(
+            household: store.household,
+            profile: store.profile,
+            events: [dupEvent1, dupEvent2],
+            exportedAt: store.now
+        )
+        let restoredCount = try store.importLosslessJSONData(backupData)
+        #expect(restoredCount == 1)
+        #expect(store.events.filter { $0.id == dupId }.count == 1)
+
+        // 4. logManualNursing and logPump clamp NaN / Inf / oversized values safely without trapping
+        let nanNursing = store.logManualNursing(
+            startedAt: makeDate(hour: 12, minute: 0),
+            leftMinutes: .nan,
+            rightMinutes: .infinity
+        )
+        if case .feeding(let meta) = nanNursing.metadata {
+            #expect(meta.durationMinutes == 0)
+            #expect(meta.leftDurationSeconds == nil)
+            #expect(meta.rightDurationSeconds == nil)
+        } else {
+            Issue.record("Expected feeding event")
+        }
+
+        let hugeNursing = store.logManualNursing(
+            startedAt: makeDate(hour: 12, minute: 5),
+            minutes: 999_999,
+            side: .left
+        )
+        if case .feeding(let meta) = hugeNursing.metadata {
+            #expect(meta.durationMinutes == 1_440)
+            #expect(meta.leftDurationSeconds == 1_440 * 60)
+        } else {
+            Issue.record("Expected feeding event")
+        }
+
+        let hostilePump = store.logPump(
+            startedAt: makeDate(hour: 12, minute: 10),
+            amount: 1e20,
+            unit: .ml,
+            durationMinutes: .infinity,
+            leftAmount: .nan,
+            rightAmount: 999_999,
+            leftDurationMinutes: 1e20,
+            rightDurationMinutes: .nan
+        )
+        if case .pump(let meta) = hostilePump.metadata {
+            #expect((meta.amountMl ?? 0) <= 10_000)
+            #expect((meta.durationMinutes ?? 0) <= 1_440)
+            #expect((meta.leftDurationSeconds ?? 0) <= 1_440 * 60)
+            #expect(meta.rightDurationSeconds == nil)
+        } else {
+            Issue.record("Expected pump event")
+        }
     }
 }
 

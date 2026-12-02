@@ -1361,21 +1361,23 @@ private struct NapScheduleEditorSheet: View {
                 }
 
                 ForEach(Array(wakeWindows.indices), id: \.self) { index in
-                    let minutes = wakeWindows[index]
-                    ScheduleStepperRow(
-                        label: "Awake before nap \(index + 1)",
-                        value: FormattingHelpers.formatWakeWindowFraction(minutes: minutes),
-                        canDecrement: minutes > 45,
-                        canIncrement: minutes < 420,
-                        onDecrement: {
-                            guard index < wakeWindows.count else { return }
-                            wakeWindows[index] = max(45, wakeWindows[index] - 15)
-                        },
-                        onIncrement: {
-                            guard index < wakeWindows.count else { return }
-                            wakeWindows[index] = min(420, wakeWindows[index] + 15)
-                        }
-                    )
+                    if index < wakeWindows.count {
+                        let minutes = wakeWindows[index]
+                        ScheduleStepperRow(
+                            label: "Awake before nap \(index + 1)",
+                            value: FormattingHelpers.formatWakeWindowFraction(minutes: minutes),
+                            canDecrement: minutes > 45,
+                            canIncrement: minutes < 420,
+                            onDecrement: {
+                                guard index < wakeWindows.count else { return }
+                                wakeWindows[index] = max(45, wakeWindows[index] - 15)
+                            },
+                            onIncrement: {
+                                guard index < wakeWindows.count else { return }
+                                wakeWindows[index] = min(420, wakeWindows[index] + 15)
+                            }
+                        )
+                    }
                 }
 
                 ScheduleStepperRow(
@@ -1526,24 +1528,26 @@ private struct FeedMealScheduleEditorSheet: View {
                 }
 
                 ForEach(Array(mealTargets.indices), id: \.self) { index in
-                    let minutes = mealTargets[index]
-                    let slotLabel = FormattingHelpers.formatMealSlot(
-                        MealSlotClassifier.classify(minutesFromMidnight: minutes)
-                    )
-                    ScheduleStepperRow(
-                        label: slotLabel,
-                        value: FormattingHelpers.formatMinutesFromMidnight(minutes),
-                        canDecrement: minutes > 360,
-                        canIncrement: minutes < 1200,
-                        onDecrement: {
-                            guard index < mealTargets.count else { return }
-                            mealTargets[index] = max(360, mealTargets[index] - 15)
-                        },
-                        onIncrement: {
-                            guard index < mealTargets.count else { return }
-                            mealTargets[index] = min(1200, mealTargets[index] + 15)
-                        }
-                    )
+                    if index < mealTargets.count {
+                        let minutes = mealTargets[index]
+                        let slotLabel = FormattingHelpers.formatMealSlot(
+                            MealSlotClassifier.classify(minutesFromMidnight: minutes)
+                        )
+                        ScheduleStepperRow(
+                            label: slotLabel,
+                            value: FormattingHelpers.formatMinutesFromMidnight(minutes),
+                            canDecrement: minutes > 360,
+                            canIncrement: minutes < 1200,
+                            onDecrement: {
+                                guard index < mealTargets.count else { return }
+                                mealTargets[index] = max(360, mealTargets[index] - 15)
+                            },
+                            onIncrement: {
+                                guard index < mealTargets.count else { return }
+                                mealTargets[index] = min(1200, mealTargets[index] + 15)
+                            }
+                        )
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: BLSpacing.space1) {

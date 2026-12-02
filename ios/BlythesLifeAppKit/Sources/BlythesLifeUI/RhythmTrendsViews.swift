@@ -1527,8 +1527,11 @@ public struct RhythmPumpingTrendCard: View {
     }
 
     private func timeOfDayStrip(buckets: [RhythmPumpTimeOfDayBucket]) -> some View {
-        let maxValue = buckets.map { unit == .oz ? $0.avgOz : $0.avgMl }.max() ?? 0
-        let safeMax = maxValue > 0 ? maxValue : 1.0
+        let maxValue = buckets.map { bucket -> Double in
+            let raw = unit == .oz ? bucket.avgOz : bucket.avgMl
+            return raw.isFinite ? max(0, raw) : 0
+        }.max() ?? 0
+        let safeMax = (maxValue.isFinite && maxValue > 0) ? maxValue : 1.0
 
         return VStack(alignment: .leading, spacing: BLSpacing.space2) {
             Text("Output by time of day")
@@ -1536,9 +1539,13 @@ public struct RhythmPumpingTrendCard: View {
 
             HStack(alignment: .bottom, spacing: BLSpacing.space2) {
                 ForEach(buckets) { bucket in
-                    let value = unit == .oz ? bucket.avgOz : bucket.avgMl
+                    let rawValue = unit == .oz ? bucket.avgOz : bucket.avgMl
+                    let value = rawValue.isFinite ? max(0, rawValue) : 0
+                    let ratio = value / safeMax
+                    let safeRatio = ratio.isFinite ? min(1.0, max(0.0, ratio)) : 0
+                    let computedHeight = 44.0 * CGFloat(safeRatio)
                     let barHeight: CGFloat = bucket.sessionCount > 0 && value > 0
-                        ? max(4, 44.0 * CGFloat(value / safeMax))
+                        ? max(4, computedHeight.isFinite ? computedHeight : 4)
                         : 2.0
                     let amountText: String = bucket.sessionCount > 0
                         ? RhythmTrendFormat.volume(oz: bucket.avgOz, ml: bucket.avgMl, unit: unit)
@@ -1725,7 +1732,8 @@ public struct RhythmDiaperHealthTrendCard: View {
 
     private func healthCareSection(health: RhythmHealthMetrics) -> some View {
         let dayNoun = summary.loggedDayCount == 1 ? "day" : "days"
-        let adherenceFraction = min(1.0, max(0.0, health.vitaminDAdherencePercent / 100.0))
+        let rawAdherence = health.vitaminDAdherencePercent / 100.0
+        let adherenceFraction = rawAdherence.isFinite ? min(1.0, max(0.0, rawAdherence)) : 0.0
 
         return VStack(alignment: .leading, spacing: BLSpacing.space2) {
             Rectangle()
@@ -1751,14 +1759,15 @@ public struct RhythmDiaperHealthTrendCard: View {
                     }
 
                     GeometryReader { geo in
-                        let width = max(0, geo.size.width)
+                        let width = geo.size.width.isFinite ? max(0, geo.size.width) : 0
+                        let fillWidth = width * adherenceFraction
                         ZStack(alignment: .leading) {
                             RoundedRectangle(cornerRadius: 3, style: .continuous)
                                 .fill(theme.bgSunken)
                                 .frame(width: width, height: 6)
                             RoundedRectangle(cornerRadius: 3, style: .continuous)
                                 .fill(theme.medicine.solid)
-                                .frame(width: width * adherenceFraction, height: 6)
+                                .frame(width: fillWidth.isFinite ? max(0, fillWidth) : 0, height: 6)
                         }
                     }
                     .frame(height: 6)
@@ -1819,7 +1828,11 @@ public struct RhythmChartBarItem: Identifiable, Sendable, Equatable {
     public let accessibilitySummary: String
 
     public var totalValue: Double {
-        max(0, primaryValue) + max(0, secondaryValue) + max(0, tertiaryValue)
+        let primary = primaryValue.isFinite ? max(0, primaryValue) : 0
+        let secondary = secondaryValue.isFinite ? max(0, secondaryValue) : 0
+        let tertiary = tertiaryValue.isFinite ? max(0, tertiaryValue) : 0
+        let sum = primary + secondary + tertiary
+        return sum.isFinite ? sum : 0
     }
 
     public init(
@@ -1882,7 +1895,15 @@ public struct RhythmStackedBarChart: View {
         self.averageValue = averageValue
         self.averageLabel = averageLabel
         self.legendItems = legendItems
-        self.chartHeight = chartHeight
+        self.chartHeight = chartHeight.isFinite ? max(24, chartHeight) : 128
+    }
+
+    private static func sanitizedNonNegative(_ value: Double) -> Double {
+        value.isFinite ? max(0, value) : 0
+    }
+
+    private static func sanitizedDimension(_ value: CGFloat) -> CGFloat {
+        value.isFinite ? max(0, value) : 0
     }
 
     private var barSpacing: CGFloat {
@@ -1894,9 +1915,12 @@ public struct RhythmStackedBarChart: View {
     }
 
     private var scaleMax: Double {
-        let maxBar = items.map(\.totalValue).max() ?? 0
-        let maxCandidate = max(maxBar, averageValue ?? 0)
-        return maxCandidate > 0 ? maxCandidate * 1.14 : 1.0
+        let maxBar = items.map { Self.sanitizedNonNegative($0.totalValue) }.max() ?? 0
+        let sanitizedAvg = averageValue.map(Self.sanitizedNonNegative) ?? 0
+        let maxCandidate = max(maxBar, sanitizedAvg)
+        guard maxCandidate.isFinite && maxCandidate > 0 else { return 1.0 }
+        let padded = maxCandidate * 1.14
+        return padded.isFinite ? padded : maxCandidate
     }
 
     private var selectedItem: RhythmChartBarItem? {
@@ -1912,7 +1936,9 @@ public struct RhythmStackedBarChart: View {
 
             VStack(spacing: 4) {
                 GeometryReader { geo in
-                    let plotHeight = max(24, geo.size.height)
+                    let safeGeoWidth = Self.sanitizedDimension(geo.size.width)
+                    let safeGeoHeight = Self.sanitizedDimension(geo.size.height)
+                    let plotHeight = max(24, safeGeoHeight)
                     let maxScale = scaleMax
 
                     ZStack(alignment: .bottom) {
@@ -1922,17 +1948,21 @@ public struct RhythmStackedBarChart: View {
                             .frame(height: BLSpacing.borderWidth)
 
                         // Average reference line
-                        if let avg = averageValue, avg > 0 {
-                            let ratio = min(1.0, max(0.0, avg / maxScale))
-                            let yFromTop = plotHeight * (1.0 - CGFloat(ratio))
+                        if let rawAvg = averageValue {
+                            let avg = Self.sanitizedNonNegative(rawAvg)
+                            if avg > 0 {
+                                let rawRatio = avg / maxScale
+                                let ratio = rawRatio.isFinite ? min(1.0, max(0.0, rawRatio)) : 0
+                                let yFromTop = Self.sanitizedDimension(plotHeight * (1.0 - CGFloat(ratio)))
 
-                            averageReferenceOverlay(
-                                width: geo.size.width,
-                                yFromTop: yFromTop,
-                                label: averageLabel ?? "avg"
-                            )
-                            .frame(width: geo.size.width, height: plotHeight, alignment: .topLeading)
-                            .allowsHitTesting(false)
+                                averageReferenceOverlay(
+                                    width: safeGeoWidth,
+                                    yFromTop: yFromTop,
+                                    label: averageLabel ?? "avg"
+                                )
+                                .frame(width: safeGeoWidth, height: plotHeight, alignment: .topLeading)
+                                .allowsHitTesting(false)
+                            }
                         }
 
                         // Vertical stacked bars
@@ -2027,11 +2057,13 @@ public struct RhythmStackedBarChart: View {
     }
 
     private func averageReferenceOverlay(width: CGFloat, yFromTop: CGFloat, label: String) -> some View {
-        let clampedY = min(max(12, yFromTop), chartHeight - 4)
+        let safeWidth = Self.sanitizedDimension(width)
+        let maxY = max(12, Self.sanitizedDimension(chartHeight) - 4)
+        let clampedY = min(max(12, Self.sanitizedDimension(yFromTop)), maxY)
         return ZStack(alignment: .topTrailing) {
             Path { path in
                 path.move(to: CGPoint(x: 0, y: clampedY))
-                path.addLine(to: CGPoint(x: width, y: clampedY))
+                path.addLine(to: CGPoint(x: safeWidth, y: clampedY))
             }
             .stroke(
                 theme.textTertiary.opacity(0.6),
@@ -2058,8 +2090,19 @@ public struct RhythmStackedBarChart: View {
     ) -> some View {
         let isSelected = selectedBarID == item.id
         let isDimmed = selectedBarID != nil && !isSelected
-        let total = item.totalValue
-        let barHeight = total > 0 ? max(3, plotHeight * CGFloat(total / maxScale)) : 0
+        let primary = Self.sanitizedNonNegative(item.primaryValue)
+        let secondary = Self.sanitizedNonNegative(item.secondaryValue)
+        let tertiary = Self.sanitizedNonNegative(item.tertiaryValue)
+        let rawTotal = primary + secondary + tertiary
+        let total = rawTotal.isFinite ? rawTotal : 0
+        let safeMaxScale = (maxScale.isFinite && maxScale > 0) ? maxScale : 1.0
+        let safePlotHeight = Self.sanitizedDimension(plotHeight)
+        let rawRatio = total / safeMaxScale
+        let safeRatio = rawRatio.isFinite ? min(1.0, max(0.0, rawRatio)) : 0
+        let rawBarHeight = safePlotHeight * CGFloat(safeRatio)
+        let barHeight: CGFloat = total > 0
+            ? min(safePlotHeight, max(3, Self.sanitizedDimension(rawBarHeight)))
+            : 0
         let barShape = UnevenRoundedRectangle(
             topLeadingRadius: topCornerRadius,
             bottomLeadingRadius: 0,
@@ -2077,11 +2120,14 @@ public struct RhythmStackedBarChart: View {
                 Color.clear
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if total > 0 {
+                if total > 0 && barHeight > 0 {
                     let safeTotal = max(total, 0.0001)
-                    let primaryHeight = barHeight * CGFloat(max(0, item.primaryValue) / safeTotal)
-                    let secondaryHeight = barHeight * CGFloat(max(0, item.secondaryValue) / safeTotal)
-                    let tertiaryHeight = max(0, barHeight - primaryHeight - secondaryHeight)
+                    let rawPrimaryHeight = barHeight * CGFloat(primary / safeTotal)
+                    let primaryHeight = min(barHeight, Self.sanitizedDimension(rawPrimaryHeight))
+                    let remainingAfterPrimary = max(0, barHeight - primaryHeight)
+                    let rawSecondaryHeight = barHeight * CGFloat(secondary / safeTotal)
+                    let secondaryHeight = min(remainingAfterPrimary, Self.sanitizedDimension(rawSecondaryHeight))
+                    let tertiaryHeight = Self.sanitizedDimension(barHeight - primaryHeight - secondaryHeight)
 
                     VStack(spacing: 0) {
                         if tertiaryHeight > 0.01, let tertiaryColor {
@@ -2284,7 +2330,11 @@ private struct RhythmSplitBarView: View {
     let segments: [RhythmSplitSegment]
 
     var body: some View {
-        let totalFraction = max(segments.reduce(0.0) { $0 + max(0, $1.fraction) }, 0.0001)
+        let rawTotalFraction = segments.reduce(0.0) { partial, segment in
+            let safeFraction = segment.fraction.isFinite ? max(0, segment.fraction) : 0
+            return partial + safeFraction
+        }
+        let totalFraction = (rawTotalFraction.isFinite && rawTotalFraction > 0.0001) ? rawTotalFraction : 0.0001
 
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
@@ -2292,17 +2342,21 @@ private struct RhythmSplitBarView: View {
                 .foregroundStyle(theme.textSecondary)
 
             GeometryReader { geo in
-                let visible = segments.filter { $0.fraction > 0.001 }
-                let width = max(0, geo.size.width)
+                let visible = segments.filter { $0.fraction.isFinite && $0.fraction > 0.001 }
+                let width = geo.size.width.isFinite ? max(0, geo.size.width) : 0
                 let spacingTotal = CGFloat(max(0, visible.count - 1))
                 let usableWidth = max(0, width - spacingTotal)
 
                 HStack(spacing: 1) {
                     ForEach(visible) { segment in
-                        let normalized = max(0, segment.fraction) / totalFraction
+                        let safeFraction = segment.fraction.isFinite ? max(0, segment.fraction) : 0
+                        let rawNormalized = safeFraction / totalFraction
+                        let normalized = rawNormalized.isFinite ? min(1.0, max(0.0, rawNormalized)) : 0
+                        let rawSegmentWidth = usableWidth * CGFloat(normalized)
+                        let segmentWidth = rawSegmentWidth.isFinite ? max(2, rawSegmentWidth) : 2
                         Rectangle()
                             .fill(segment.color)
-                            .frame(width: max(2, usableWidth * CGFloat(normalized)))
+                            .frame(width: segmentWidth)
                     }
                 }
                 .frame(width: width, height: 6, alignment: .leading)

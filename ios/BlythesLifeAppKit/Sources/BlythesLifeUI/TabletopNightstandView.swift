@@ -178,13 +178,15 @@ public struct TabletopNightstandView: View {
 
             // Primary oversized sleepy-thumb sleep/wake toggle (60pt+ height)
             BLButton(
-                nap.primaryActionLabel,
+                store.isSyncingLiveNapAction ? "Checking…" : nap.primaryActionLabel,
                 variant: nap.isAsleep ? .ink : .primary,
                 size: .lg,
                 isBlock: true,
                 icon: nap.isAsleep ? BLSymbol.sun : BLSymbol.moon
             ) {
-                store.toggleNap()
+                Task { @MainActor in
+                    await store.toggleNapSyncSafe()
+                }
             }
 
             // Three oversized 60pt+ sleepy-thumb quick action pads

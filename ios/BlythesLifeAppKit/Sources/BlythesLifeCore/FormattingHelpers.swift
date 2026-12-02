@@ -6,6 +6,12 @@ import Foundation
 public enum FormattingHelpers: Sendable {
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
+    private static func safeRoundedInt(_ value: Double, min minVal: Int = 0, max maxVal: Int = 1_000_000) -> Int {
+        guard value.isFinite else { return minVal }
+        let clamped = Swift.min(Swift.max(value, Double(minVal)), Double(maxVal))
+        return Int(clamped.rounded())
+    }
+
     /// Formats a local clock timestamp such as `"10:45 AM"` or `"6:45 AM"`.
     public static func formatClock(_ date: Date, timeZone: TimeZone = .current) -> String {
         var calendar = Calendar(identifier: .gregorian)
@@ -43,7 +49,7 @@ public enum FormattingHelpers: Sendable {
 
     /// Formats a minute duration such as `"2h 22m"` or `"34m"`.
     public static func formatDuration(minutes: Double) -> String {
-        let total = max(0, Int(minutes.rounded()))
+        let total = safeRoundedInt(minutes, min: 0)
         let hours = total / 60
         let remainder = total % 60
         if hours > 0 {
@@ -110,7 +116,7 @@ public enum FormattingHelpers: Sendable {
     /// Returns `nil` when the rounded magnitude is less than 1 minute.
     public static func formatSignedDurationDelta(minutes: Double) -> String? {
         guard minutes.isFinite else { return nil }
-        let rounded = Int(minutes.rounded())
+        let rounded = safeRoundedInt(minutes, min: -1_000_000, max: 1_000_000)
         guard abs(rounded) >= 1 else { return nil }
         let sign = rounded > 0 ? "+" : "-"
         let magnitude = abs(rounded)
@@ -152,7 +158,7 @@ public enum FormattingHelpers: Sendable {
     /// Formats a whole-number percentage such as `"72%"`.
     public static func formatPercent(_ value: Double) -> String {
         let safe = value.isFinite ? value : 0
-        let rounded = Int(safe.rounded())
+        let rounded = safeRoundedInt(safe, min: -1_000_000, max: 1_000_000)
         return "\(rounded)%"
     }
 
@@ -177,14 +183,14 @@ public enum FormattingHelpers: Sendable {
     /// Formats a calm relative expiry countdown such as `"Expires in 23h"`, `"Expires in 45m"`, or `"Expired"`.
     public static func formatExpiryCountdown(_ expiresAt: Date, asOf now: Date) -> String {
         let remainingSeconds = expiresAt.timeIntervalSince(now)
-        guard remainingSeconds > 0 else {
+        guard remainingSeconds.isFinite, remainingSeconds > 0 else {
             return "Expired"
         }
         if remainingSeconds >= 3600 {
-            let hours = Int(remainingSeconds / 3600.0)
+            let hours = safeRoundedInt((remainingSeconds / 3600.0).rounded(.down), min: 1)
             return "Expires in \(hours)h"
         }
-        let minutes = max(1, Int(remainingSeconds / 60.0))
+        let minutes = safeRoundedInt((remainingSeconds / 60.0).rounded(.down), min: 1)
         return "Expires in \(minutes)m"
     }
 
@@ -412,12 +418,12 @@ public enum FormattingHelpers: Sendable {
                     return " · Ended \(last == .left ? "left" : "right")"
                 }()
                 if leftSec > 0 && rightSec > 0 {
-                    let lm = max(1, Int((Double(leftSec) / 60.0).rounded()))
-                    let rm = max(1, Int((Double(rightSec) / 60.0).rounded()))
-                    let total = max(Int(fallbackMinutes.rounded()), lm + rm)
+                    let lm = safeRoundedInt(Double(leftSec) / 60.0, min: 1)
+                    let rm = safeRoundedInt(Double(rightSec) / 60.0, min: 1)
+                    let total = max(safeRoundedInt(fallbackMinutes, min: 0), lm + rm)
                     return "\(total)m · Left \(lm)m, Right \(rm)m\(endedSuffix)"
                 }
-                let total = max(1, Int(fallbackMinutes.rounded()))
+                let total = safeRoundedInt(fallbackMinutes, min: 1)
                 let side = meta.side ?? (leftSec > 0 ? .left : (rightSec > 0 ? .right : .both))
                 let suffix = (side == .both) ? endedSuffix : ""
                 return "\(total)m · \(formatSide(side))\(suffix)"
@@ -466,12 +472,12 @@ public enum FormattingHelpers: Sendable {
             }
 
             if let mins = durationMins {
-                parts.append("\(max(1, Int(mins.rounded())))m")
+                parts.append("\(safeRoundedInt(mins, min: 1))m")
             }
 
             let hasSplitAmounts = (meta.leftAmountMl ?? 0) > 0 && (meta.rightAmountMl ?? 0) > 0
-            let leftMin = leftSec > 0 ? max(1, Int((Double(leftSec) / 60.0).rounded())) : nil
-            let rightMin = rightSec > 0 ? max(1, Int((Double(rightSec) / 60.0).rounded())) : nil
+            let leftMin = leftSec > 0 ? safeRoundedInt(Double(leftSec) / 60.0, min: 1) : nil
+            let rightMin = rightSec > 0 ? safeRoundedInt(Double(rightSec) / 60.0, min: 1) : nil
             let hasDistinctBothDurations: Bool = {
                 guard let leftMin, let rightMin else { return false }
                 return leftMin != rightMin

@@ -3,6 +3,29 @@ import BlythesLifeDesignSystem
 import BlythesLifeShared
 import SwiftUI
 
+/// Main-actor coordinator for routing notification taps into the root SwiftUI shell,
+/// preserving pending routes across cold-launch session restoration.
+@MainActor
+public final class BlythesLifeNotificationRouter {
+    public static let shared = BlythesLifeNotificationRouter()
+    public private(set) var pendingOpenKind: BLEventKind?
+
+    public func requestOpenLogSheet(_ kind: BLEventKind) {
+        pendingOpenKind = kind
+        NotificationCenter.default.post(
+            name: Notification.Name("BlythesLifeOpenLogSheet"),
+            object: nil,
+            userInfo: ["kind": kind.rawValue]
+        )
+    }
+
+    public func consumePendingOpenKind() -> BLEventKind? {
+        let kind = pendingOpenKind
+        pendingOpenKind = nil
+        return kind
+    }
+}
+
 /// Primary navigation destinations across iPhone tab bar, iPhone Duo, and iPad sidebar.
 public enum BlythesLifeTab: String, CaseIterable, Identifiable, Sendable, Hashable {
     case today
@@ -41,6 +64,7 @@ public struct BlythesLifeRootView: View {
     @State private var activeSheet: LogSheetRequest?
     @State private var reviewingSheet: ScannedSheetRecord?
     @State private var splitVisibility: NavigationSplitViewVisibility = .all
+    @State private var hasHandledInitialTask = false
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -84,18 +108,24 @@ public struct BlythesLifeRootView: View {
         .task {
             store.startClock()
             await store.resumeLiveSession()
+            await store.refreshPumpNotificationAuthorization()
+            await store.syncPumpNotificationsAsync()
+            hasHandledInitialTask = true
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
             }
             store.stopClock()
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
-                Task { @MainActor in
-                    await store.refreshPumpNotificationAuthorization()
-                    await store.resumeLiveSession()
-                    await store.syncPumpNotificationsAsync()
-                }
+        .onChange(of: scenePhase) { oldPhase, newPhase in
+            if newPhase == .background {
+                store.markAppDidEnterBackground()
+                return
+            }
+            guard hasHandledInitialTask, oldPhase != .active, newPhase == .active else { return }
+            Task { @MainActor in
+                await store.resumeLiveSession()
+                await store.refreshPumpNotificationAuthorization()
+                await store.syncPumpNotificationsAsync()
             }
         }
         .onDisappear {
@@ -247,19 +277,28 @@ private struct BlythesLifeRootShell: View {
                 .zIndex(40)
             }
         }
+        .onAppear {
+            consumePendingNotificationRouteIfReady()
+        }
         .onChange(of: store.sessionStage) { _, newStage in
             if newStage != .ready {
                 activeSheet = nil
                 reviewingSheet = nil
                 selectedTab = .today
+            } else {
+                consumePendingNotificationRouteIfReady()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("BlythesLifeOpenLogSheet"))) { notification in
+            if consumePendingNotificationRouteIfReady() {
+                return
+            }
             guard store.sessionStage == .ready else { return }
-            if (notification.userInfo?["kind"] as? String) == "pump" {
+            if let rawKind = notification.userInfo?["kind"] as? String,
+               let kind = BLEventKind(rawValue: rawKind) {
                 reviewingSheet = nil
                 selectedTab = .today
-                openLogSheet(.pump)
+                openLogSheet(kind)
             }
         }
         .animation(
@@ -447,6 +486,18 @@ private struct BlythesLifeRootShell: View {
     }
 
     // MARK: - Navigation Actions & Layout Metrics
+
+    @discardableResult
+    private func consumePendingNotificationRouteIfReady() -> Bool {
+        guard store.sessionStage == .ready else { return false }
+        guard let kind = BlythesLifeNotificationRouter.shared.consumePendingOpenKind() else {
+            return false
+        }
+        reviewingSheet = nil
+        selectedTab = .today
+        openLogSheet(kind)
+        return true
+    }
 
     private func openLogSheet(_ kind: BLEventKind) {
         store.dismissToast()

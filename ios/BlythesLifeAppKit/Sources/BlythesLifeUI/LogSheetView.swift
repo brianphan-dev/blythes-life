@@ -678,37 +678,37 @@ public struct LogSheetView: View {
     }
 
     private var parsedNursingLeftMinutes: Double {
-        max(0, Double(nursingLeftMinutesText) ?? 0)
+        sanitizedDurationMinutes(Double(nursingLeftMinutesText) ?? 0)
     }
 
     private var parsedNursingRightMinutes: Double {
-        max(0, Double(nursingRightMinutesText) ?? 0)
+        sanitizedDurationMinutes(Double(nursingRightMinutesText) ?? 0)
     }
 
     private var parsedPumpLeftAmount: Double {
-        max(0, Double(pumpLeftAmountText) ?? 0)
+        sanitizedNonNegativeDouble(Double(pumpLeftAmountText))
     }
 
     private var parsedPumpRightAmount: Double {
-        max(0, Double(pumpRightAmountText) ?? 0)
+        sanitizedNonNegativeDouble(Double(pumpRightAmountText))
     }
 
     private var parsedPumpSharedDuration: Double {
-        max(0, Double(pumpDurationText) ?? 0)
+        sanitizedDurationMinutes(Double(pumpDurationText) ?? 0)
     }
 
     private var parsedPumpLeftDuration: Double {
-        max(0, Double(pumpLeftDurationText) ?? 0)
+        sanitizedDurationMinutes(Double(pumpLeftDurationText) ?? 0)
     }
 
     private var parsedPumpRightDuration: Double {
-        max(0, Double(pumpRightDurationText) ?? 0)
+        sanitizedDurationMinutes(Double(pumpRightDurationText) ?? 0)
     }
 
     private var resolvedManualPumpInput: ResolvedPumpInput {
         let leftAmt = pumpVolumeMode == .bySide ? parsedPumpLeftAmount : 0
         let rightAmt = pumpVolumeMode == .bySide ? parsedPumpRightAmount : 0
-        let combinedAmt = pumpVolumeMode == .combined ? max(0, Double(amountText) ?? 0) : 0
+        let combinedAmt = pumpVolumeMode == .combined ? sanitizedNonNegativeDouble(Double(amountText)) : 0
         let totalDisplayAmount = pumpVolumeMode == .bySide ? (leftAmt + rightAmt) : combinedAmt
 
         let leftDur: Double?
@@ -2173,15 +2173,15 @@ public struct LogSheetView: View {
             )
 
         case .nursing:
-            let leftMins = parsedNursingLeftMinutes
-            let rightMins = parsedNursingRightMinutes
-            let total = leftMins + rightMins
+            let leftMins = sanitizedDurationMinutes(parsedNursingLeftMinutes)
+            let rightMins = sanitizedDurationMinutes(parsedNursingRightMinutes)
+            let total = sanitizedDurationMinutes(leftMins + rightMins)
             guard total > 0 else { return }
             let side: BreastSide = (leftMins > 0 && rightMins > 0)
                 ? .both
                 : (leftMins > 0 ? .left : .right)
-            let leftDurationSeconds = leftMins > 0 ? Int((leftMins * 60.0).rounded()) : nil
-            let rightDurationSeconds = rightMins > 0 ? Int((rightMins * 60.0).rounded()) : nil
+            let leftDurationSeconds = leftMins > 0 ? sanitizedDurationSeconds(fromMinutes: leftMins) : nil
+            let rightDurationSeconds = rightMins > 0 ? sanitizedDurationSeconds(fromMinutes: rightMins) : nil
             let resolvedLastSide: BreastSide = (side == .both) ? nursingLastSide : side
             updated.startedAt = timestamp
             updated.endedAt = timestamp.addingTimeInterval(total * 60.0)
@@ -2218,16 +2218,17 @@ public struct LogSheetView: View {
                 }
                 return nil
             }()
-            let leftSec = resolved.leftDurationMinutes.map { max(1, Int(($0 * 60.0).rounded())) }
-            let rightSec = resolved.rightDurationMinutes.map { max(1, Int(($0 * 60.0).rounded())) }
+            let leftSec = resolved.leftDurationMinutes.map { max(1, sanitizedDurationSeconds(fromMinutes: $0)) }
+            let rightSec = resolved.rightDurationMinutes.map { max(1, sanitizedDurationSeconds(fromMinutes: $0)) }
+            let clampedSessionDuration = resolved.sessionDurationMinutes.map(sanitizedDurationMinutes)
             updated.startedAt = timestamp
-            updated.endedAt = resolved.sessionDurationMinutes.map { timestamp.addingTimeInterval($0 * 60.0) }
+            updated.endedAt = clampedSessionDuration.map { timestamp.addingTimeInterval($0 * 60.0) }
             updated.metadata = .pump(
                 PumpMetadata(
                     amountMl: totalMl,
                     displayUnit: volumeUnit,
                     side: resolved.side,
-                    durationMinutes: resolved.sessionDurationMinutes,
+                    durationMinutes: clampedSessionDuration,
                     leftAmountMl: leftMl,
                     rightAmountMl: rightMl,
                     leftDurationSeconds: leftSec,
@@ -2377,8 +2378,8 @@ private struct LiveNursingTimerSection: View {
             .frame(minHeight: 36)
 
             BLNursingTimer(
-                leftSeconds: Int(elapsed.left),
-                rightSeconds: Int(elapsed.right),
+                leftSeconds: sanitizedElapsedSeconds(elapsed.left),
+                rightSeconds: sanitizedElapsedSeconds(elapsed.right),
                 activeSide: session.activeSide?.rawValue
             ) { sideId in
                 store.tapNursingSide(sideId == "right" ? .right : .left)
@@ -2403,7 +2404,7 @@ private struct LiveNursingCommitButton: View {
                 return "Tap a side to start"
             }
             let elapsed = session.elapsedSeconds(asOf: store.now)
-            let mins = max(1, Int((elapsed.total / 60.0).rounded()))
+            let mins = sanitizedElapsedMinutes(fromSeconds: elapsed.total)
             return "Log \(mins) min nursing"
         }()
 
@@ -2439,9 +2440,9 @@ private struct LivePumpTimerSection: View {
                 .frame(minHeight: 36)
 
                 BLPumpTimer(
-                    sessionSeconds: Int(elapsed.session),
-                    leftSeconds: Int(elapsed.left),
-                    rightSeconds: Int(elapsed.right),
+                    sessionSeconds: sanitizedElapsedSeconds(elapsed.session),
+                    leftSeconds: sanitizedElapsedSeconds(elapsed.left),
+                    rightSeconds: sanitizedElapsedSeconds(elapsed.right),
                     isLeftRunning: session.isLeftRunning,
                     isRightRunning: session.isRightRunning,
                     onTapSide: { sideId in
@@ -2495,7 +2496,7 @@ private struct LivePumpCommitButton: View {
                 return "Start a side above"
             }
             let elapsed = session.elapsedSeconds(asOf: store.now)
-            let mins = max(1, Int((elapsed.session / 60.0).rounded()))
+            let mins = sanitizedElapsedMinutes(fromSeconds: elapsed.session)
             let leftUsed = session.leftAccumulatedSeconds > 0 || session.isLeftRunning
             let rightUsed = session.rightAccumulatedSeconds > 0 || session.isRightRunning
             let leftVal = max(0, Double(leftAmountText) ?? 0)
@@ -2614,4 +2615,34 @@ private struct PoopColorChipStyle: ButtonStyle {
                 )
         }
     }
+}
+
+// MARK: - Numeric Sanitization Helpers
+
+private let maxLogDurationMinutes: Double = 1440.0
+
+private func sanitizedDurationMinutes(_ value: Double) -> Double {
+    guard value.isFinite else { return 0 }
+    return min(max(value, 0), maxLogDurationMinutes)
+}
+
+private func sanitizedDurationSeconds(fromMinutes value: Double) -> Int {
+    let clamped = sanitizedDurationMinutes(value)
+    return Int((clamped * 60.0).rounded())
+}
+
+private func sanitizedElapsedSeconds(_ seconds: TimeInterval) -> Int {
+    guard seconds.isFinite else { return 0 }
+    return Int(min(max(seconds, 0), maxLogDurationMinutes * 60.0))
+}
+
+private func sanitizedElapsedMinutes(fromSeconds seconds: TimeInterval) -> Int {
+    guard seconds.isFinite else { return 1 }
+    let clampedMinutes = min(max(seconds / 60.0, 0), maxLogDurationMinutes)
+    return max(1, Int(clampedMinutes.rounded()))
+}
+
+private func sanitizedNonNegativeDouble(_ value: Double?) -> Double {
+    guard let value, value.isFinite else { return 0 }
+    return max(0, value)
 }

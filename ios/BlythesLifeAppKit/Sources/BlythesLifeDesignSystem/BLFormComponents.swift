@@ -306,13 +306,14 @@ public struct BLTextField: View {
             let shape = RoundedRectangle(cornerRadius: BLRadius.md, style: .continuous)
             Group {
                 if isMultiline {
+                    let lowerLineLimit = max(1, minLines)
                     TextField(
                         "",
                         text: $text,
                         prompt: Text(placeholder).foregroundStyle(theme.textTertiary),
                         axis: .vertical
                     )
-                    .lineLimit(minLines...8)
+                    .lineLimit(lowerLineLimit...max(lowerLineLimit, 8))
                 } else {
                     TextField(
                         "",
@@ -402,7 +403,7 @@ public struct BLAmountField: View {
                     }
                     return false
                 }
-                text = filtered
+                text = String(filtered.prefix(7))
             }
         )
     }

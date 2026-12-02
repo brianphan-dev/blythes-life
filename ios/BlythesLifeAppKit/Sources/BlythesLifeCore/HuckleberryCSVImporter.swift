@@ -864,6 +864,16 @@ public enum HuckleberryCSVImporter: Sendable {
         )
     }
 
+    private static let maxReasonableDurationMinutes: Double = 10_080.0
+    private static let maxReasonableWeightLbs: Double = 500.0
+
+    private static func validatedDurationMinutes(_ value: Double) -> Double? {
+        guard value.isFinite, value >= 0, value <= maxReasonableDurationMinutes else {
+            return nil
+        }
+        return value
+    }
+
     private static func buildTummyTime(
         startedAt: Date,
         endedAt: Date?,
@@ -871,17 +881,20 @@ public enum HuckleberryCSVImporter: Sendable {
         notes: String?
     ) -> BuiltEvent {
         let effectiveDurationMinutes: Double? = {
-            if let durationMinutes, durationMinutes > 0 {
+            if let durationMinutes, durationMinutes.isFinite, durationMinutes > 0, durationMinutes <= maxReasonableDurationMinutes {
                 return durationMinutes
             }
             if let endedAt, endedAt > startedAt {
-                return endedAt.timeIntervalSince(startedAt) / 60.0
+                let wallMinutes = endedAt.timeIntervalSince(startedAt) / 60.0
+                if wallMinutes.isFinite, wallMinutes > 0, wallMinutes <= maxReasonableDurationMinutes {
+                    return wallMinutes
+                }
             }
             return nil
         }()
 
         var parts: [String] = ["Tummy time"]
-        if let dur = effectiveDurationMinutes, dur > 0 {
+        if let dur = effectiveDurationMinutes, dur.isFinite, dur > 0, dur <= maxReasonableDurationMinutes {
             let roundedMinutes = max(1, Int(dur.rounded()))
             parts.append("\(roundedMinutes) min")
         }
@@ -910,7 +923,7 @@ public enum HuckleberryCSVImporter: Sendable {
         let lowered = trimmed.lowercased()
         if lowered.hasSuffix("lbs.oz") {
             let numberPart = String(trimmed.dropLast(6)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let lbs = Double(numberPart), lbs.isFinite, lbs >= 0 {
+            if let lbs = Double(numberPart), lbs.isFinite, lbs >= 0, lbs <= maxReasonableWeightLbs {
                 let totalOz = Int((lbs * 16.0).rounded())
                 let wholeLbs = totalOz / 16
                 let remOz = totalOz % 16
@@ -992,7 +1005,11 @@ public enum HuckleberryCSVImporter: Sendable {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard trimmed.hasSuffix(sideToken) else { continue }
             let core = String(trimmed.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let minutes = parseDurationMinutes(core) {
+            if let minutes = parseDurationMinutes(core),
+               minutes.isFinite,
+               minutes >= 0,
+               minutes <= maxReasonableDurationMinutes
+            {
                 return Int((minutes * 60.0).rounded())
             }
         }
@@ -1005,13 +1022,18 @@ public enum HuckleberryCSVImporter: Sendable {
 
         // HH:MM or HH:MM:SS
         if trimmed.contains(":") {
-            let parts = trimmed.split(separator: ":").compactMap { Double($0) }
+            let rawParts = trimmed.split(separator: ":")
+            let parts = rawParts.compactMap { Double($0) }
+            guard parts.count == rawParts.count, parts.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+                return nil
+            }
             if parts.count == 2 {
-                return parts[0] * 60.0 + parts[1]
+                return validatedDurationMinutes(parts[0] * 60.0 + parts[1])
             }
             if parts.count == 3 {
-                return parts[0] * 60.0 + parts[1] + (parts[2] / 60.0)
+                return validatedDurationMinutes(parts[0] * 60.0 + parts[1] + (parts[2] / 60.0))
             }
+            return nil
         }
 
         // "1h 17m" / "15m"
@@ -1020,18 +1042,21 @@ public enum HuckleberryCSVImporter: Sendable {
         let tokens = trimmed.split(whereSeparator: \.isWhitespace)
         for token in tokens {
             if token.hasSuffix("h"), let h = Double(token.dropLast()) {
+                guard h.isFinite, h >= 0 else { return nil }
                 totalMinutes += h * 60.0
                 matched = true
             } else if token.hasSuffix("m"), let m = Double(token.dropLast()) {
+                guard m.isFinite, m >= 0 else { return nil }
                 totalMinutes += m
                 matched = true
             }
         }
         if matched {
-            return totalMinutes
+            return validatedDurationMinutes(totalMinutes)
         }
 
-        return Double(trimmed)
+        guard let rawMinutes = Double(trimmed) else { return nil }
+        return validatedDurationMinutes(rawMinutes)
     }
 
     private static func parseDiaperSize(in text: String) -> DiaperSize? {

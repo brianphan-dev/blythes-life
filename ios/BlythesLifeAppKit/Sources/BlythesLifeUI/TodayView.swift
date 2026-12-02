@@ -228,8 +228,12 @@ public struct TodayView: View {
             isOver: nap.isOver,
             caption: nap.fullCaption,
             captionHighlight: nap.highlightedClockTime,
-            actionLabel: nap.primaryActionLabel,
-            onAction: { store.toggleNap() },
+            actionLabel: store.isSyncingLiveNapAction ? "Checking…" : nap.primaryActionLabel,
+            onAction: {
+                Task { @MainActor in
+                    await store.toggleNapSyncSafe()
+                }
+            },
             secondaryLabel: nap.secondaryActionLabel,
             onSecondary: { onOpenLog(.sleep) }
         )

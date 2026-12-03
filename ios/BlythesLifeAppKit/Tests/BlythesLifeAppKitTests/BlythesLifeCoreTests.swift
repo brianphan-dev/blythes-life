@@ -908,6 +908,146 @@ struct DuoPostureResolverTests {
             }
         }
     }
+
+    @Test("quantizedHardwareState collapses hinge-angle and sub-pixel divisionRect jitter while preserving real transitions")
+    func quantizedHardwareStateCollapsesJitter() {
+        // 1. Continuous floating-point CoreMotion jitter & sub-pixel rect jitter while fully open -> identical snapshot
+        let q1 = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: 3.1401,
+            divisionRect: CGRect(x: 410.1, y: 0.2, width: 20.4, height: 840.2)
+        )
+        let q2 = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: 3.1412,
+            divisionRect: CGRect(x: 410.4, y: 0.4, width: 19.6, height: 839.8)
+        )
+        let q3 = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: .fullyOpen,
+            hingeAngleRadians: 3.1415,
+            divisionRect: CGRect(x: 410.0, y: 0.0, width: 20.0, height: 840.0)
+        )
+        #expect(q1 == q2)
+        #expect(q2 == q3)
+        #expect(q1.status == .fullyOpen)
+        #expect(q1.angleBandRadians == .pi)
+        #expect(q1.divisionRect == CGRect(x: 410, y: 0, width: 20, height: 840))
+
+        // 2. Concrete status transitions map to discrete canonical angles & preserve transitions
+        let partialA = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: .partiallyOpen,
+            hingeAngleRadians: 1.5701,
+            divisionRect: CGRect(x: 0.2, y: 410.4, width: 840.2, height: 20.1)
+        )
+        let partialB = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: .partiallyOpen,
+            hingeAngleRadians: 1.5709,
+            divisionRect: CGRect(x: 0.4, y: 409.7, width: 839.9, height: 19.8)
+        )
+        #expect(partialA == partialB)
+        #expect(partialA.status == .partiallyOpen)
+        #expect(partialA.angleBandRadians == .pi / 2)
+        #expect(partialA.divisionRect == CGRect(x: 0, y: 410, width: 840, height: 20))
+        #expect(partialA != q1)
+
+        let closed = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: .closed,
+            hingeAngleRadians: 0.015,
+            divisionRect: .zero
+        )
+        #expect(closed.status == .closed)
+        #expect(closed.angleBandRadians == 0)
+        #expect(closed.divisionRect == nil)
+
+        // Invalid / empty / sub-point empty rects normalize cleanly to nil
+        #expect(
+            DuoPostureResolver.quantizedHardwareState(
+                hingeStatus: .closed,
+                hingeAngleRadians: nil,
+                divisionRect: .null
+            ).divisionRect == nil
+        )
+        #expect(
+            DuoPostureResolver.quantizedHardwareState(
+                hingeStatus: .closed,
+                hingeAngleRadians: nil,
+                divisionRect: .infinite
+            ).divisionRect == nil
+        )
+        #expect(
+            DuoPostureResolver.quantizedHardwareState(
+                hingeStatus: .closed,
+                hingeAngleRadians: nil,
+                divisionRect: CGRect(x: 0, y: 0, width: 0.2, height: 10)
+            ).divisionRect == nil
+        )
+
+        // 3. When status is nil or .unknown, quantize strictly on tabletopAngleRange band crossings
+        let nilTabletopA = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: nil,
+            hingeAngleRadians: 1.15,
+            divisionRect: CGRect(x: 0, y: 410, width: 840, height: 20)
+        )
+        let nilTabletopB = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: nil,
+            hingeAngleRadians: 2.10,
+            divisionRect: CGRect(x: 0.2, y: 410.3, width: 840.2, height: 20.1)
+        )
+        #expect(nilTabletopA == nilTabletopB)
+        #expect(nilTabletopA.angleBandRadians == .pi / 2)
+
+        let nilFlatA = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: nil,
+            hingeAngleRadians: 2.95,
+            divisionRect: CGRect(x: 0, y: 410, width: 840, height: 20)
+        )
+        let nilFlatB = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: nil,
+            hingeAngleRadians: 3.14,
+            divisionRect: CGRect(x: 0, y: 410, width: 840, height: 20)
+        )
+        #expect(nilFlatA == nilFlatB)
+        #expect(nilFlatA.angleBandRadians == .pi)
+        #expect(nilTabletopA != nilFlatA)
+
+        // Unknown status and non-finite/nil angles
+        let unknownTabletop = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: .unknown,
+            hingeAngleRadians: 1.5,
+            divisionRect: nil
+        )
+        #expect(unknownTabletop.angleBandRadians == .pi / 2)
+        let unknownNaN = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: .unknown,
+            hingeAngleRadians: .nan,
+            divisionRect: nil
+        )
+        #expect(unknownNaN.angleBandRadians == nil)
+        let nilNoAngle = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: nil,
+            hingeAngleRadians: nil,
+            divisionRect: nil
+        )
+        #expect(nilNoAngle.angleBandRadians == nil)
+
+        // Resolved posture preserves tabletop-band transition when status is nil
+        let resolvedTabletop = DuoPostureResolver.resolve(
+            containerSize: CGSize(width: 840, height: 840),
+            horizontalSizeClass: .regular,
+            hingeStatus: nilTabletopA.status,
+            hingeAngle: nilTabletopA.angleBandRadians,
+            divisionRect: nilTabletopA.divisionRect
+        )
+        let resolvedUnfolded = DuoPostureResolver.resolve(
+            containerSize: CGSize(width: 840, height: 840),
+            horizontalSizeClass: .regular,
+            hingeStatus: nilFlatA.status,
+            hingeAngle: nilFlatA.angleBandRadians,
+            divisionRect: nilFlatA.divisionRect
+        )
+        #expect(resolvedTabletop.isTabletop)
+        #expect(resolvedUnfolded.isUnfoldedDuo)
+    }
 }
 
 // MARK: - Store Lifecycle & Tracking Tests
@@ -6418,6 +6558,120 @@ struct LiveBackendIntegrationTests {
             Issue.record("Expected pump event")
         }
     }
+
+    @Test("markAppDidEnterBackground stops live clock and SSE stream cleanly, and foreground resume restores both")
+    @MainActor
+    func backgroundStopsClockAndSSEAndForegroundResumesSmoothly() async throws {
+        let now = Date()
+        var state = SampleSeedData.makeDemoState(referenceDate: now)
+        state.isSignedInWithApple = true
+        state.isDemoPreview = false
+        state.hasCompletedHouseholdSetup = true
+        state.outbox = []
+        state.serverWatermark = now.addingTimeInterval(-60)
+
+        let household = state.household
+        let profile = state.profile
+        let userId = state.currentUserId
+
+        struct StreamCounters: Sendable {
+            var connectCount: Int = 0
+            var terminationCount: Int = 0
+            var pullCount: Int = 0
+        }
+        let counters = OSAllocatedUnfairLock<StreamCounters>(initialState: StreamCounters())
+
+        let mockAPI = MockBackendAPI()
+        mockAPI.state.withLock { s in
+            s.meHandler = { _ in
+                AuthMeResponse(
+                    user: UserDTO(id: userId, displayName: "Brian", primaryEmail: "brian@icloud.com"),
+                    households: [household]
+                )
+            }
+            s.listProfilesHandler = { _ in [profile] }
+            s.syncPullHandler = { _, _, _ in
+                counters.withLock { $0.pullCount += 1 }
+                return SyncPullResponse(
+                    events: [],
+                    profiles: [],
+                    serverWatermark: Date(),
+                    hasMore: false
+                )
+            }
+            s.syncStreamHandler = { _ in
+                counters.withLock { $0.connectCount += 1 }
+                return AsyncThrowingStream { continuation in
+                    continuation.onTermination = { _ in
+                        counters.withLock { $0.terminationCount += 1 }
+                    }
+                }
+            }
+        }
+
+        let tokenStore = InMemoryAuthTokenStorage(
+            initialTokens: StoredAuthTokens(
+                accessToken: "bg-lifecycle-access",
+                refreshToken: "bg-lifecycle-refresh",
+                expiresAt: now.addingTimeInterval(3600),
+                deviceId: "device-bg-lifecycle"
+            )
+        )
+        let store = BlythesLifeStore(
+            storage: InMemoryLocalStateStorage(initialState: state),
+            apiClient: mockAPI,
+            tokenStore: tokenStore
+        )
+        defer {
+            store.stopClock()
+            store.stopRealtimeSync()
+        }
+
+        store.startClock(intervalSeconds: 0.1)
+        await store.resumeLiveSession()
+
+        for _ in 0 ..< 40 where counters.withLock({ $0.connectCount }) < 1 {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        #expect(store.isClockRunning == true)
+        #expect(store.isRealtimeSyncActive == true)
+        #expect(counters.withLock { $0.connectCount } == 1)
+        #expect(counters.withLock { $0.terminationCount } == 0)
+
+        // Enter background: clock and SSE stream must stop cleanly immediately.
+        store.markAppDidEnterBackground()
+        #expect(store.isClockRunning == false)
+        #expect(store.isRealtimeSyncActive == false)
+
+        for _ in 0 ..< 40 where counters.withLock({ $0.terminationCount }) < 1 {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(counters.withLock { $0.terminationCount } == 1)
+
+        // Verify store.now remains quiescent while backgrounded (zero timer invalidations).
+        let backgroundedNow = store.now
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(store.now == backgroundedNow)
+
+        // Return to foreground: restart clock + resumeLiveSession() restores both cleanly.
+        if !store.isClockRunning {
+            store.startClock(intervalSeconds: 0.1)
+        }
+        await store.resumeLiveSession()
+
+        for _ in 0 ..< 40 where counters.withLock({ $0.connectCount }) < 2 {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        #expect(store.isClockRunning == true)
+        #expect(store.isRealtimeSyncActive == true)
+        #expect(counters.withLock { $0.connectCount } == 2)
+        #expect(counters.withLock { $0.pullCount } >= 2)
+
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(store.now > backgroundedNow)
+    }
 }
 
 // MARK: - URLSessionBackendAPIClient Exact Route Verification
@@ -7162,6 +7416,61 @@ struct PortabilityAndInfrastructureTests {
 
         try storage.clear()
         #expect(try storage.load() == nil)
+    }
+
+    @Test("FileLocalStateStorage.saveAsync coalesces rapid bursts off-main and clear cancels pending queued writes")
+    func fileLocalStateStorageSaveAsyncCoalescingAndClear() async throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blythes-life-async-test-\(UUID().uuidString)")
+            .appendingPathComponent("state.json")
+        defer {
+            try? FileManager.default.removeItem(at: tempURL.deletingLastPathComponent())
+        }
+
+        let storage = FileLocalStateStorage(fileURL: tempURL)
+
+        // 1. Burst 25 rapid async writes -> coalesces to latest snapshot durably on disk.
+        var latestSeed = SampleSeedData.makeDemoState()
+        for index in 0 ..< 25 {
+            var snapshot = SampleSeedData.makeDemoState()
+            snapshot.profile.displayName = "Blythe Burst \(index)"
+            snapshot.colorMode = (index % 2 == 0) ? .day : .night
+            latestSeed = snapshot
+            storage.saveAsync(snapshot)
+        }
+
+        storage.flushPendingWrites()
+
+        let loaded = try storage.load()
+        #expect(loaded == latestSeed)
+        #expect(loaded?.profile.displayName == "Blythe Burst 24")
+
+        // Verify true on-disk durability via an independent FileLocalStateStorage instance.
+        let readerStorage = FileLocalStateStorage(fileURL: tempURL)
+        let persistedOnDisk = try readerStorage.load()
+        #expect(persistedOnDisk == latestSeed)
+
+        // 2. saveAsync followed immediately by load() flushes pending writes automatically.
+        var followUp = latestSeed
+        followUp.profile.displayName = "Blythe Immediate Read"
+        storage.saveAsync(followUp)
+        #expect(try storage.load()?.profile.displayName == "Blythe Immediate Read")
+
+        // 3. Rapid saveAsync burst immediately followed by clear() never resurrects the file.
+        for index in 0 ..< 20 {
+            var stale = latestSeed
+            stale.profile.displayName = "Stale Write \(index)"
+            storage.saveAsync(stale)
+        }
+        try storage.clear()
+        storage.flushPendingWrites()
+
+        #expect(!FileManager.default.fileExists(atPath: tempURL.path))
+        #expect(try storage.load() == nil)
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(!FileManager.default.fileExists(atPath: tempURL.path))
+        #expect(try readerStorage.load() == nil)
     }
 
     @Test("PersistedAppState decodes legacy JSON missing hasCompletedHouseholdSetup and isDemoPreview cleanly")

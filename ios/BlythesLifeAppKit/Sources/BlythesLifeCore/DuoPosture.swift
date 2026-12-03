@@ -165,6 +165,57 @@ public enum DuoPostureResolver: Sendable {
     public static let tabletopAngleRange: ClosedRange<Double> = 0.70 ... 2.65
     private static let syntheticHingeThickness: CGFloat = 20
 
+    /// Quantizes continuous CoreMotion hinge-angle readings and sub-pixel division rects into discrete
+    /// layout-significant bands so micro-radian or sub-point hardware jitter never triggers redundant redraws.
+    public static func quantizedHardwareState(
+        hingeStatus: HingeHardwareStatus?,
+        hingeAngleRadians: Double?,
+        divisionRect: CGRect?
+    ) -> (status: HingeHardwareStatus?, angleBandRadians: Double?, divisionRect: CGRect?) {
+        let quantizedRect: CGRect?
+        if let validRect = normalizedDivisionRect(divisionRect),
+           validRect.origin.x.isFinite,
+           validRect.origin.y.isFinite,
+           validRect.size.width.isFinite,
+           validRect.size.height.isFinite
+        {
+            let roundedWidth = validRect.size.width.rounded()
+            let roundedHeight = validRect.size.height.rounded()
+            if roundedWidth > 0 && roundedHeight > 0 {
+                let roundedX = validRect.origin.x.rounded()
+                let roundedY = validRect.origin.y.rounded()
+                quantizedRect = CGRect(
+                    x: roundedX == 0 ? 0 : roundedX,
+                    y: roundedY == 0 ? 0 : roundedY,
+                    width: roundedWidth,
+                    height: roundedHeight
+                )
+            } else {
+                quantizedRect = nil
+            }
+        } else {
+            quantizedRect = nil
+        }
+
+        let angleBand: Double?
+        switch hingeStatus {
+        case .closed:
+            angleBand = 0
+        case .partiallyOpen:
+            angleBand = .pi / 2
+        case .fullyOpen:
+            angleBand = .pi
+        case .unknown, .none:
+            if let angle = hingeAngleRadians, angle.isFinite {
+                angleBand = tabletopAngleRange.contains(angle) ? (.pi / 2) : .pi
+            } else {
+                angleBand = nil
+            }
+        }
+
+        return (status: hingeStatus, angleBandRadians: angleBand, divisionRect: quantizedRect)
+    }
+
     public static func resolve(
         containerSize: CGSize,
         horizontalSizeClass: LayoutSizeClass?,
@@ -428,21 +479,27 @@ public struct DuoHardwareSnapshot: Sendable, Equatable {
 
 /// Transparent UIKit probe that attaches `UIHingeInteraction` and queries `view.reservedRegions(kind: .division)` on iOS 27.1+.
 public struct DuoHardwareObserverView: UIViewRepresentable {
+    public var isActive: Bool
     public var onUpdate: @MainActor (DuoHardwareSnapshot) -> Void
 
-    public init(onUpdate: @escaping @MainActor (DuoHardwareSnapshot) -> Void) {
+    public init(
+        isActive: Bool = true,
+        onUpdate: @escaping @MainActor (DuoHardwareSnapshot) -> Void
+    ) {
+        self.isActive = isActive
         self.onUpdate = onUpdate
     }
 
     public func makeUIView(context: Context) -> DuoHardwareProbeView {
         let view = DuoHardwareProbeView()
         view.onUpdate = onUpdate
+        view.setActive(isActive)
         return view
     }
 
     public func updateUIView(_ uiView: DuoHardwareProbeView, context: Context) {
         uiView.onUpdate = onUpdate
-        uiView.refreshDivisionRegion()
+        uiView.setActive(isActive)
     }
 }
 
@@ -450,6 +507,7 @@ public struct DuoHardwareObserverView: UIViewRepresentable {
 public final class DuoHardwareProbeView: UIView {
     var onUpdate: (@MainActor (DuoHardwareSnapshot) -> Void)?
 
+    private var isObservingActive: Bool = true
     private var hingeInteractionBox: AnyObject?
     private var currentSnapshot = DuoHardwareSnapshot()
     private var lastPublishedSnapshot: DuoHardwareSnapshot?
@@ -467,7 +525,22 @@ public final class DuoHardwareProbeView: UIView {
     private func commonInit() {
         isUserInteractionEnabled = false
         backgroundColor = .clear
+        attachHingeInteractionIfNeeded()
+    }
 
+    func setActive(_ active: Bool) {
+        guard active != isObservingActive else { return }
+        isObservingActive = active
+        if active {
+            attachHingeInteractionIfNeeded()
+            refreshDivisionRegion()
+        } else {
+            detachHingeInteraction()
+        }
+    }
+
+    private func attachHingeInteractionIfNeeded() {
+        guard hingeInteractionBox == nil else { return }
         if #available(iOS 27.1, tvOS 27.1, visionOS 27.1, *) {
             let interaction = UIHingeInteraction { [weak self] _, update in
                 guard let self else { return }
@@ -478,22 +551,44 @@ public final class DuoHardwareProbeView: UIView {
         }
     }
 
+    private func detachHingeInteraction() {
+        if #available(iOS 27.1, tvOS 27.1, visionOS 27.1, *) {
+            if let interaction = hingeInteractionBox as? UIHingeInteraction {
+                removeInteraction(interaction)
+            }
+        }
+        hingeInteractionBox = nil
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
+        guard isObservingActive else { return }
         refreshDivisionRegion()
     }
 
     public override func didMoveToWindow() {
         super.didMoveToWindow()
+        guard isObservingActive else { return }
         refreshDivisionRegion()
     }
 
     func refreshDivisionRegion() {
+        guard isObservingActive else { return }
         if #available(iOS 27.1, tvOS 27.1, visionOS 27.1, *) {
             let regions = reservedRegions(kind: .division)
             let activeFrame = regions.first(where: { $0.isActive && !$0.frame.isEmpty })?.frame
-            if currentSnapshot.divisionRect != activeFrame {
-                currentSnapshot.divisionRect = activeFrame
+            let quantized = DuoPostureResolver.quantizedHardwareState(
+                hingeStatus: currentSnapshot.hingeStatus,
+                hingeAngleRadians: currentSnapshot.hingeAngleRadians,
+                divisionRect: activeFrame
+            )
+            let nextSnapshot = DuoHardwareSnapshot(
+                hingeStatus: quantized.status,
+                hingeAngleRadians: quantized.angleBandRadians,
+                divisionRect: quantized.divisionRect
+            )
+            if currentSnapshot != nextSnapshot {
+                currentSnapshot = nextSnapshot
                 publishIfChanged()
             }
         }
@@ -501,14 +596,28 @@ public final class DuoHardwareProbeView: UIView {
 
     @available(iOS 27.1, tvOS 27.1, visionOS 27.1, *)
     private func handleHingeUpdate(_ hinge: UIHinge?) {
+        guard isObservingActive else { return }
+        let rawStatus: HingeHardwareStatus?
+        let rawAngle: Double?
         if let hinge {
-            currentSnapshot.hingeStatus = Self.mapStatus(hinge.status)
-            currentSnapshot.hingeAngleRadians = Double(hinge.angle)
+            rawStatus = Self.mapStatus(hinge.status)
+            rawAngle = Double(hinge.angle)
         } else {
-            currentSnapshot.hingeStatus = nil
-            currentSnapshot.hingeAngleRadians = nil
+            rawStatus = nil
+            rawAngle = nil
         }
-        refreshDivisionRegion()
+        let regions = reservedRegions(kind: .division)
+        let activeFrame = regions.first(where: { $0.isActive && !$0.frame.isEmpty })?.frame
+        let quantized = DuoPostureResolver.quantizedHardwareState(
+            hingeStatus: rawStatus,
+            hingeAngleRadians: rawAngle,
+            divisionRect: activeFrame
+        )
+        currentSnapshot = DuoHardwareSnapshot(
+            hingeStatus: quantized.status,
+            hingeAngleRadians: quantized.angleBandRadians,
+            divisionRect: quantized.divisionRect
+        )
         publishIfChanged()
     }
 
@@ -524,6 +633,7 @@ public final class DuoHardwareProbeView: UIView {
     }
 
     private func publishIfChanged() {
+        guard isObservingActive else { return }
         guard currentSnapshot != lastPublishedSnapshot else { return }
         lastPublishedSnapshot = currentSnapshot
         let snapshot = currentSnapshot

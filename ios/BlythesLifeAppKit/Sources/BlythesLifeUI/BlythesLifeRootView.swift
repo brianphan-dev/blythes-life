@@ -99,7 +99,7 @@ public struct BlythesLifeRootView: View {
         }
         #if canImport(UIKit)
         .background {
-            DuoHardwareObserverView { snapshot in
+            DuoHardwareObserverView(isActive: scenePhase == .active) { snapshot in
                 hardwareSnapshot = snapshot
             }
             .allowsHitTesting(false)
@@ -121,7 +121,11 @@ public struct BlythesLifeRootView: View {
                 store.markAppDidEnterBackground()
                 return
             }
-            guard hasHandledInitialTask, oldPhase != .active, newPhase == .active else { return }
+            guard oldPhase != .active, newPhase == .active else { return }
+            if !store.isClockRunning {
+                store.startClock()
+            }
+            guard hasHandledInitialTask else { return }
             Task { @MainActor in
                 await store.resumeLiveSession()
                 await store.refreshPumpNotificationAuthorization()

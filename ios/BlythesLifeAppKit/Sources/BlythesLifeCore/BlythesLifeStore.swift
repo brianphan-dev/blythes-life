@@ -630,6 +630,14 @@ public final class BlythesLifeStore {
 
     // MARK: - Clock Lifecycle
 
+    public var isClockRunning: Bool {
+        clockTask != nil
+    }
+
+    public var isRealtimeSyncActive: Bool {
+        sseTask != nil
+    }
+
     public func tick(now: Date) {
         self.now = now
         self.clockOffset = now.timeIntervalSince(Date())
@@ -1723,11 +1731,14 @@ public final class BlythesLifeStore {
 
     // MARK: - Sleep & Nap Actions (Multi-Device Live Sync)
 
-    /// Marks the store as having been backgrounded so the next live sleep/nap tap waits briefly for a fresh pull.
+    /// Marks the store as having been backgrounded, pausing the live clock and realtime SSE stream
+    /// so backgrounded tasks never churn SwiftUI or network sockets, and flagging a fresh pull on next live action.
     public func markAppDidEnterBackground() {
         if isLiveSession {
             needsForegroundPullBeforeLiveAction = true
         }
+        stopClock()
+        stopRealtimeSync()
     }
 
     /// Sync-safe wrapper around `toggleNap(at:)` that captures the parent's exact tap time immediately,
@@ -5939,12 +5950,8 @@ public final class BlythesLifeStore {
             pendingJoinRequest: pendingJoinRequest,
             pumpNotificationSettings: pumpNotificationSettings
         )
-        do {
-            try storage.save(snapshot)
-            lastPersistError = nil
-        } catch {
-            lastPersistError = error.localizedDescription
-        }
+        storage.saveAsync(snapshot)
+        lastPersistError = nil
     }
 
     private func triggerBackgroundFlush() {

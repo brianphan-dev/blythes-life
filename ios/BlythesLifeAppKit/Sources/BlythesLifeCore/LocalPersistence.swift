@@ -462,13 +462,27 @@ public struct PersistedAppState: Codable, Sendable, Equatable {
 public protocol LocalStateStorage: Sendable {
     func load() throws -> PersistedAppState?
     func save(_ state: PersistedAppState) throws
+    func saveAsync(_ state: PersistedAppState)
     func clear() throws
+}
+
+public extension LocalStateStorage {
+    func saveAsync(_ state: PersistedAppState) {
+        try? save(state)
+    }
 }
 
 /// Atomic file-backed persistence targeting an App Group container when configured, falling back to Application Support.
 public final class FileLocalStateStorage: LocalStateStorage, Sendable {
+    private struct AsyncWriteState: Sendable {
+        var pendingState: PersistedAppState?
+        var isDrainScheduled: Bool = false
+    }
+
     public let fileURL: URL
     private let lock = OSAllocatedUnfairLock<Void>(initialState: ())
+    private let asyncWriteLock = OSAllocatedUnfairLock<AsyncWriteState>(initialState: AsyncWriteState())
+    private let saveQueue = DispatchQueue(label: "dev.brianphan.blytheslife.persistence", qos: .utility)
 
     public init(
         appGroupIdentifier: String? = nil,
@@ -497,7 +511,8 @@ public final class FileLocalStateStorage: LocalStateStorage, Sendable {
     }
 
     public func load() throws -> PersistedAppState? {
-        try lock.withLock {
+        flushPendingWrites()
+        return try lock.withLock {
             guard FileManager.default.fileExists(atPath: fileURL.path) else {
                 return nil
             }
@@ -507,6 +522,68 @@ public final class FileLocalStateStorage: LocalStateStorage, Sendable {
     }
 
     public func save(_ state: PersistedAppState) throws {
+        asyncWriteLock.withLock { writeState in
+            writeState.pendingState = nil
+        }
+        try saveQueue.sync {
+            try saveToDisk(state)
+        }
+    }
+
+    public func saveAsync(_ state: PersistedAppState) {
+        let shouldSchedule = asyncWriteLock.withLock { writeState -> Bool in
+            writeState.pendingState = state
+            if writeState.isDrainScheduled {
+                return false
+            }
+            writeState.isDrainScheduled = true
+            return true
+        }
+
+        if shouldSchedule {
+            saveQueue.async {
+                self.drainPendingWrites()
+            }
+        }
+    }
+
+    /// Synchronously drains any coalesced asynchronous writes onto disk.
+    public func flushPendingWrites() {
+        saveQueue.sync {
+            drainPendingWrites()
+        }
+    }
+
+    public func clear() throws {
+        asyncWriteLock.withLock { writeState in
+            writeState.pendingState = nil
+        }
+        try saveQueue.sync {
+            try lock.withLock {
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    try FileManager.default.removeItem(at: fileURL)
+                }
+            }
+        }
+    }
+
+    private func drainPendingWrites() {
+        while true {
+            let nextState: PersistedAppState? = asyncWriteLock.withLock { writeState in
+                if let pending = writeState.pendingState {
+                    writeState.pendingState = nil
+                    return pending
+                } else {
+                    writeState.isDrainScheduled = false
+                    return nil
+                }
+            }
+            guard let nextState else { return }
+            try? saveToDisk(nextState)
+        }
+    }
+
+    private func saveToDisk(_ state: PersistedAppState) throws {
         try lock.withLock {
             let directory = fileURL.deletingLastPathComponent()
             if !FileManager.default.fileExists(atPath: directory.path) {
@@ -519,14 +596,6 @@ public final class FileLocalStateStorage: LocalStateStorage, Sendable {
             let options: Data.WritingOptions = [.atomic]
             #endif
             try data.write(to: fileURL, options: options)
-        }
-    }
-
-    public func clear() throws {
-        try lock.withLock {
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                try FileManager.default.removeItem(at: fileURL)
-            }
         }
     }
 }

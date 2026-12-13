@@ -47,6 +47,39 @@ public enum FormattingHelpers: Sendable {
         return "\(startClock) – \(endClock)"
     }
 
+    /// Formats a scanned paper sheet's relative date and clock label so older persisted sheets
+    /// never stay frozen on `"Today"`:
+    /// - Same calendar day: `"Today, 12:50 PM"`
+    /// - Previous calendar day: `"Yesterday, 5:00 PM"`
+    /// - Earlier in the same year: `"Wed, Dec 9 · 5:00 PM"`
+    /// - Prior year: `"Dec 9, 2025 · 5:00 PM"`
+    public static func formatSheetDateLabel(
+        _ date: Date,
+        relativeTo now: Date,
+        timeZone: TimeZone = .current
+    ) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let clock = formatClock(date, timeZone: timeZone)
+
+        if calendar.isDate(date, inSameDayAs: now) {
+            return "Today, \(clock)"
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday)
+        {
+            return "Yesterday, \(clock)"
+        }
+
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        let formatter = DateFormatter()
+        formatter.locale = posixLocale
+        formatter.calendar = calendar
+        formatter.timeZone = timeZone
+        formatter.dateFormat = sameYear ? "EEE, MMM d" : "MMM d, yyyy"
+        return "\(formatter.string(from: date)) · \(clock)"
+    }
+
     /// Formats a minute duration such as `"2h 22m"` or `"34m"`.
     public static func formatDuration(minutes: Double) -> String {
         let total = safeRoundedInt(minutes, min: 0)

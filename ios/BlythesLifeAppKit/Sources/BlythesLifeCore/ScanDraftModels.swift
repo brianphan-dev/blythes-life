@@ -449,4 +449,10 @@ public struct ScannedSheetRecord: Codable, Sendable, Identifiable, Equatable {
     public var canConfirm: Bool {
         includedDraftCount > 0 && unresolvedAmbiguityCount == 0
     }
+
+    /// Dynamically computes the list/badge date label from `scannedAt` relative to `now`,
+    /// ensuring persisted sheets from prior days roll over from `"Today"` cleanly.
+    public func displayListLabel(relativeTo now: Date, timeZone: TimeZone = .current) -> String {
+        FormattingHelpers.formatSheetDateLabel(scannedAt, relativeTo: now, timeZone: timeZone)
+    }
 }

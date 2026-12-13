@@ -684,6 +684,46 @@ struct FormattingHelpersTests {
         #expect(FormattingHelpers.formatExpiryCountdown(now.addingTimeInterval(-300), asOf: now) == "Expired")
     }
 
+    @Test("ScannedSheetRecord displayListLabel updates dynamically across Today, Yesterday, same year, and prior year")
+    func sheetRelativeDateLabelFormatting() throws {
+        let tz = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+
+        func makeTimestamp(year: Int, month: Int, day: Int, hour: Int, minute: Int) throws -> Date {
+            try #require(cal.date(from: DateComponents(
+                timeZone: tz,
+                year: year,
+                month: month,
+                day: day,
+                hour: hour,
+                minute: minute
+            )))
+        }
+
+        let now = try makeTimestamp(year: 2026, month: 12, day: 12, hour: 20, minute: 51)
+        let earlierToday = try makeTimestamp(year: 2026, month: 12, day: 12, hour: 12, minute: 50)
+        let yesterday = try makeTimestamp(year: 2026, month: 12, day: 11, hour: 17, minute: 5)
+        let earlierSameYear = try makeTimestamp(year: 2026, month: 12, day: 9, hour: 16, minute: 15)
+        let priorYear = try makeTimestamp(year: 2025, month: 12, day: 9, hour: 9, minute: 30)
+
+        #expect(FormattingHelpers.formatSheetDateLabel(earlierToday, relativeTo: now, timeZone: tz) == "Today, 12:50 PM")
+        #expect(FormattingHelpers.formatSheetDateLabel(yesterday, relativeTo: now, timeZone: tz) == "Yesterday, 5:05 PM")
+        #expect(FormattingHelpers.formatSheetDateLabel(earlierSameYear, relativeTo: now, timeZone: tz) == "Wed, Dec 9 · 4:15 PM")
+        #expect(FormattingHelpers.formatSheetDateLabel(priorYear, relativeTo: now, timeZone: tz) == "Dec 9, 2025 · 9:30 AM")
+
+        // A persisted sheet whose stored `listLabel` was frozen as "Today, 4:15 PM" rolls over cleanly.
+        let persistedOldSheet = ScannedSheetRecord(
+            title: "Grandma's sheet, 4:15 PM",
+            subtitle: "Entries saved",
+            listLabel: "Today, 4:15 PM",
+            scannedAt: earlierSameYear,
+            status: .confirmed,
+            confirmedEntryCount: 6
+        )
+        #expect(persistedOldSheet.displayListLabel(relativeTo: now, timeZone: tz) == "Wed, Dec 9 · 4:15 PM")
+    }
+
     @Test("FormattingHelpers classifies untagged meals by local time and exposes canonical formatMealSlot")
     func timeAwareMealTitleAndScanDraftFallback() throws {
         let tzId = SampleSeedData.defaultTimeZoneIdentifier

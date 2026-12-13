@@ -267,8 +267,9 @@ public struct SheetsView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(store.scannedSheets.enumerated()), id: \.element.id) { index, sheet in
                         let isLast = index == store.scannedSheets.count - 1
+                        let sheetLabel = sheet.displayListLabel(relativeTo: store.now, timeZone: store.profileTimeZone)
                         BLListRow(
-                            label: sheet.listLabel,
+                            label: sheetLabel,
                             detail: sheet.subtitle,
                             showsChevron: true,
                             showDivider: !isLast,
@@ -278,7 +279,7 @@ public struct SheetsView: View {
                                 } else {
                                     let count = sheet.confirmedEntryCount
                                     let noun = count == 1 ? "entry" : "entries"
-                                    store.showInfoToast("\(count) \(noun) already saved from \(sheet.listLabel)")
+                                    store.showInfoToast("\(count) \(noun) already saved from \(sheetLabel)")
                                 }
                             }
                         ) {
@@ -632,7 +633,10 @@ public struct ScanReviewView: View {
                 )
                 .disabled(isConfirming)
                 Spacer()
-                BLBadge(sheet.listLabel, tone: .neutral)
+                BLBadge(
+                    sheet.displayListLabel(relativeTo: store.now, timeZone: store.profileTimeZone),
+                    tone: .neutral
+                )
             }
             .padding(.top, 10)
             .padding(.horizontal, BLSpacing.space3)
